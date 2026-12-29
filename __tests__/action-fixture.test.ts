@@ -1,0 +1,624 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const entry = fileURLToPath(new URL("../dist/index.js", import.meta.url));
+const url = "https://example.test/Checkout";
+const issue = {
+  category: "accessibility",
+  ruleId: "button-name",
+  severity: "critical",
+  title: "Missing name",
+  selector: "#save",
+};
+const audit = {
+  status: "completed",
+  job_id: "fixture-1",
+  url,
+  mode: "standard",
+  scores: { overall: 81 },
+  issues: [issue],
+};
+const envelope = (data: unknown) => ({
+  meta: { command: "audit", version: "0.8.3", args: [] },
+  data,
+});
+
+// Exercise exactly what action.yml ships. Only our fixture executable can supply CLI output.
+function run(
+  result: unknown,
+  inputs: Record<string, string> = {},
+  base?: string,
+) {
+  const cwd = mkdtempSync(join(tmpdir(), "vx-action-"));
+  try {
+    const output = join(cwd, "outputs");
+    const summary = join(cwd, "summary");
+    writeFileSync(output, "");
+    writeFileSync(summary, "");
+    writeFileSync(
+      join(cwd, "npx"),
+      '#!/bin/sh\nprintf "%s\\n" "$AUDIT_FIXTURE"\n',
+      { mode: 0o700 },
+    );
+    const file = join(cwd, ".vertaaux-baseline.json");
+    if (base !== undefined) {
+      // The PR checkout deliberately disagrees with the immutable base commit.
+      const git = (...args: string[]) =>
+        execFileSync("git", args, {
+          cwd,
+          encoding: "utf8",
+          env: { PATH: process.env.PATH, HOME: cwd, GIT_CONFIG_NOSYSTEM: "1" },
+        }).trim();
+      git("init", "--quiet");
+      writeFileSync(file, base);
+      git("add", ".vertaaux-baseline.json");
+      git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "Provide a fixed baseline for the offline Action test",
+        "-m",
+        "This temporary repository contains synthetic data only.",
+      );
+      const sha = git("rev-parse", "HEAD");
+      writeFileSync(file, "{}");
+      const event = join(cwd, "event.json");
+      writeFileSync(
+        event,
+        JSON.stringify({ pull_request: { number: 1, base: { sha } } }),
+      );
+      inputs = {
+        ...inputs,
+        GITHUB_EVENT_NAME: "pull_request",
+        GITHUB_EVENT_PATH: event,
+      };
+    }
+    const child = spawnSync(process.execPath, [entry], {
+      cwd,
+      encoding: "utf8",
+      timeout: 10000,
+      env: {
+        PATH: [cwd, dirname(process.execPath), "/usr/bin"].join(delimiter),
+        INPUT_MODE: "standard",
+        HOME: cwd,
+        RUNNER_TEMP: cwd,
+        GITHUB_OUTPUT: output,
+        GITHUB_STEP_SUMMARY: summary,
+        INPUT_URL: url,
+        "INPUT_API-KEY": "synthetic",
+        "INPUT_UPLOAD-SARIF": "false",
+        "INPUT_FAIL-ON-CRITICAL": "true",
+        AUDIT_FIXTURE: JSON.stringify(result),
+        ...inputs,
+      },
+    });
+    assert.ifError(child.error);
+    return {
+      baseline: existsSync(file) ? readFileSync(file, "utf8") : undefined,
+      status: child.status,
+      log: child.stdout + child.stderr,
+      outputs: readFileSync(output, "utf8"),
+      summary: readFileSync(summary, "utf8"),
+    };
+  } finally {
+    rmSync(cwd, { force: true, recursive: true });
+  }
+}
+
+for (const [label, result] of [
+  ["pinned CLI envelope", envelope(audit)],
+  ["legacy flat result", audit],
+] as const) {
+  test(label + " uses reported scores and fails on a critical issue", () => {
+    const actual = run(result);
+    assert.equal(actual.status, 1, actual.log);
+    assert.match(actual.log, /Found 1 critical issue/);
+    assert.match(actual.outputs, /overall-score<<[^\n]+\n81\n/);
+    assert.match(actual.outputs, /job-id<<[^\n]+\nfixture-1\n/);
+    assert.match(actual.outputs, /critical-count<<[^\n]+\n1\n/);
+    assert.ok(actual.outputs.includes(JSON.stringify(result)));
+  });
+}
+
+test("a real zero fails the score threshold", () => {
+  const actual = run(
+    envelope({ ...audit, issues: [], scores: { overall: 0 } }),
+    { INPUT_THRESHOLD: "10" },
+  );
+  assert.equal(actual.status, 1, actual.log);
+  assert.match(actual.log, /Overall score 0 is below threshold 10/);
+});
+
+for (const [label, scores, metadata, inputs] of [
+  ["missing overall", {}, {}, { INPUT_THRESHOLD: "0" }],
+  ["missing category", { overall: 94 }, {}, { INPUT_THRESHOLDS: "accessibility: 80" }],
+  ["non-numeric category", { clarity: "90" }, {}, { INPUT_THRESHOLDS: "clarity: 70" }],
+  ["out-of-range score", { accessibility: 105 }, {}, { INPUT_THRESHOLDS: "accessibility: 70" }],
+  ["partial result", { overall: 94 }, { partial: true }, { INPUT_THRESHOLD: "80" }],
+  ["blocked result", { usability: 90 }, { blocked: true }, { INPUT_THRESHOLDS: "usability: 80" }],
+] as const) {
+  test(`a requested score gate rejects ${label}`, () => {
+    const actual = run(envelope({ ...audit, issues: [], scores, metadata }), inputs);
+    assert.equal(actual.status, 1, actual.log);
+    assert.match(actual.log, /Cannot evaluate .*threshold/i);
+    assert.doesNotMatch(actual.log, /All threshold checks passed/);
+  });
+}
+
+const low = { ...issue, severity: "low" };
+const firstPage = {
+  ...audit,
+  issues: Array.from({ length: 100 }, () => low),
+  total_issues: 101,
+  total_pages: 2,
+  page: 1,
+  per_page: 100,
+};
+
+for (const [label, result] of [
+  ["a first page missing one finding", firstPage],
+  ["multiple pages without a total", { ...audit, issues: [low], total_pages: 2 }],
+  ["a partial scan", { ...audit, issues: [low], metadata: { partial: true } }],
+  ["a blocked scan", { ...audit, issues: [], metadata: { blocked: true } }],
+  ["a skipped check", { ...audit, issues: [], metadata: { skipped_checks: ["keyboard"] } }],
+  ["a partial manifest", { ...audit, issues: [], metadata: { scanManifest: { partial: true } } }],
+  ["mismatched check coverage", {
+    ...audit,
+    issues: [],
+    metadata: {
+      scanManifest: {
+        requested: ["keyboard", "accessibility"], completed: ["keyboard"],
+        advanced: [], advancedCompleted: [], skipped: [], advancedSkipped: [], partial: false,
+      },
+    },
+  }],
+  ["an unclassified finding", { ...audit, issues: [{ title: "Unknown severity" }] }],
+] as const) {
+  test(`the critical gate cannot pass ${label} without a score threshold`, () => {
+    const actual = run(envelope(result));
+    assert.equal(actual.status, 1, actual.log);
+    assert.match(actual.log, /Cannot evaluate.*critical/i);
+    assert.doesNotMatch(actual.log, /All threshold checks passed/);
+    assert.doesNotMatch(actual.outputs, /critical-count<</);
+  });
+}
+
+test("a report-only run can still expose a partial page when the critical check is off", () => {
+  const actual = run(envelope(firstPage), { "INPUT_FAIL-ON-CRITICAL": "false" });
+  assert.equal(actual.status, 0, actual.log);
+  assert.match(actual.outputs, /issues-count<<[^\n]+\n100\n/);
+});
+
+test("a client that collected all pages can still clear the critical check", () => {
+  const result = { ...firstPage, issues: [...firstPage.issues, low] };
+  const actual = run(envelope(result));
+  assert.equal(actual.status, 0, actual.log);
+  assert.match(actual.outputs, /issues-count<<[^\n]+\n101\n/);
+});
+
+test("the critical check counts complete grouped issues across categories", () => {
+  const result = { ...audit, issues: { keyboard: [low], accessibility: [issue] }, total_issues: 2 };
+  const actual = run(envelope(result));
+  assert.equal(actual.status, 1, actual.log);
+  assert.match(actual.log, /Found 1 critical issue/);
+});
+
+test("a measured zero can pass a zero threshold", () => {
+  const actual = run(envelope({ ...audit, issues: [], scores: { accessibility: 0 } }), {
+    INPUT_THRESHOLDS: "accessibility: 0",
+  });
+  assert.equal(actual.status, 0, actual.log);
+});
+
+test("no score gate leaves an unscored response available for reporting", () => {
+  const actual = run(envelope({ ...audit, issues: [], scores: {} }));
+  assert.equal(actual.status, 0, actual.log);
+});
+
+test("incomplete or unrelated CLI output cannot produce a passing check", () => {
+  for (const result of [
+    envelope({ status: "failed" }),
+    envelope({ status: "processing" }),
+    envelope(null),
+    {},
+    { meta: { command: "diff" }, data: audit },
+  ]) {
+    const actual = run(result, { "INPUT_FAIL-ON-CRITICAL": "false" });
+    assert.equal(actual.status, 1, actual.log);
+    assert.doesNotMatch(actual.log, /All threshold checks passed/);
+  }
+});
+
+test("keeps a clean grouped response and a disabled critical gate green", () => {
+  for (const issues of [{ accessibility: [] }, [issue]]) {
+    const actual = run(envelope({ ...audit, issues }), {
+      "INPUT_FAIL-ON-CRITICAL": "false",
+    });
+    assert.equal(actual.status, 0, actual.log);
+    assert.match(actual.log, /All threshold checks passed/);
+  }
+});
+
+test("missing issue data cannot be interpreted as a clean audit", () => {
+  for (const issues of [undefined, null, { accessibility: null }]) {
+    const actual = run(envelope({ ...audit, issues }));
+    assert.equal(actual.status, 1, actual.log);
+    assert.match(actual.log, /missing issue data/);
+  }
+});
+
+const policy = {
+  "INPUT_FINDING-COMPARISON": "fail-on-new-critical",
+  "INPUT_FAIL-ON-CRITICAL": "false",
+};
+function saveBase() {
+  const saved = run(envelope(audit), {
+    ...policy,
+    "INPUT_UPDATE-BASELINE": "true",
+    GITHUB_REF: "refs/heads/main",
+  });
+  assert.equal(saved.status, 0, saved.log);
+  assert.ok(saved.baseline);
+  assert.ok(!saved.baseline.includes("#save"));
+  return saved.baseline;
+}
+
+const restricted = {
+  ...audit,
+  issues: { accessibility: [{ ...issue, title: "Visible issue", ruleId: "contrast", severity: "high" }] },
+  tier_shaping: { gatedIssues: { usability: 0, accessibility: 2 } },
+};
+const malformed = [
+  ["a text count", { gatedIssues: { usability: "0" } }],
+  ["a negative count", { gatedIssues: { usability: -1 } }],
+  ["a missing count map", {}],
+  ["an array instead of a count map", { gatedIssues: [] }],
+  ["no value", null],
+] as const;
+
+test("the critical check passes when only findings that are not critical are visible", () => {
+  const actual = run(envelope(restricted));
+  assert.equal(actual.status, 0, actual.log);
+  assert.match(actual.log, /visible findings only\. This account's plan hides 2 more/);
+  assert.match(actual.summary, /visible findings only/);
+  assert.match(actual.outputs, /critical-count<<[^\n]+\n0\n/);
+});
+
+test("the critical check fails on a visible critical when others are hidden", () => {
+  const actual = run(envelope({ ...restricted, issues: { accessibility: [issue] } }));
+  assert.equal(actual.status, 1, actual.log);
+  assert.match(actual.log, /Found 1 critical issue/);
+});
+
+for (const [label, tier_shaping] of malformed) {
+  test(`the critical check rejects finding visibility with ${label}`, () => {
+    const actual = run(envelope({ ...restricted, tier_shaping }));
+    assert.equal(actual.status, 1, actual.log);
+    assert.match(actual.log, /invalid finding visibility data/);
+    assert.equal(actual.outputs, "");
+  });
+}
+
+test("report-only mode shows a report with invalid finding visibility and says so", () => {
+  const actual = run(envelope({ ...restricted, tier_shaping: {} }), { "INPUT_FAIL-ON-CRITICAL": "false" });
+  assert.equal(actual.status, 0, actual.log);
+  assert.match(actual.summary, /may not include every finding/);
+});
+
+for (const [label, gatedIssues] of [
+  ["a paid response", {}],
+  ["a restricted plan that hides nothing", { accessibility: 0, usability: 0 }],
+] as const) {
+  test(`does not mention hidden findings for ${label}`, () => {
+    const actual = run(envelope({ ...restricted, tier_shaping: { gatedIssues } }));
+    assert.equal(actual.status, 0, actual.log);
+    assert.doesNotMatch(actual.log, /visible findings only/);
+  });
+}
+
+for (const comparison of ["report", "fail-on-new-critical"]) {
+  for (const [label, tier_shaping] of [["hidden findings", restricted.tier_shaping], ...malformed] as const) {
+    test(`a PR ${comparison} comparison cannot report a resolution with ${label}`, () => {
+      const actual = run(
+        envelope({ ...restricted, tier_shaping }),
+        { ...policy, "INPUT_FINDING-COMPARISON": comparison },
+        saveBase(),
+      );
+      assert.equal(actual.status, 1, actual.log);
+      assert.match(actual.log, /did not return every finding/);
+      assert.equal(actual.outputs, "");
+      assert.equal(actual.summary, "");
+    });
+  }
+}
+
+test("a restricted update saves scores without findings, so a later comparison stops", () => {
+  const saved = run(envelope(restricted), { ...policy, "INPUT_UPDATE-BASELINE": "true" });
+  assert.equal(saved.status, 0, saved.log);
+  assert.match(saved.log, /::warning::The baseline keeps scores only/);
+  const [page] = Object.values(JSON.parse(saved.baseline!).pages) as Record<string, unknown>[];
+  assert.equal(page.overall, 81);
+  assert.equal(page.findings, undefined);
+
+  const compared = run(envelope({ ...audit, issues: [] }), policy, saved.baseline);
+  assert.equal(compared.status, 1, compared.log);
+  assert.match(compared.log, /Missing or incomplete findings/);
+});
+
+for (const severity of ["blocker", "serious", "urgent\u2028"]) {
+  test(`the critical check rejects the unknown severity ${JSON.stringify(severity)}`, () => {
+    const actual = run(envelope({ ...audit, issues: [{ ...issue, severity }] }));
+    assert.equal(actual.status, 1, actual.log);
+    assert.match(actual.log, /unknown severity "/);
+    assert.equal(actual.outputs, "");
+  });
+}
+
+test("the critical check accepts every current and legacy severity except critical", () => {
+  const issues = ["high", " Medium ", "LOW", "info", "error", "warning"].map((severity) => ({ ...issue, severity }));
+  const actual = run(envelope({ ...audit, issues }));
+  assert.equal(actual.status, 0, actual.log);
+  assert.match(actual.outputs, /issues-count<<[^\n]+\n6\n/);
+});
+
+test("report-only mode still reports an unknown severity", () => {
+  const issues = [{ ...issue, severity: "blocker" }];
+  const actual = run(envelope({ ...audit, issues }), { "INPUT_FAIL-ON-CRITICAL": "false" });
+  assert.equal(actual.status, 0, actual.log);
+});
+
+test("a new-critical comparison rejects an unknown severity", () => {
+  const issues = [issue, { ...issue, severity: "blocker" }];
+  const actual = run(envelope({ ...audit, issues }), policy, saveBase());
+  assert.equal(actual.status, 1, actual.log);
+  assert.match(actual.log, /unknown severity "blocker"/);
+});
+
+test("a PR cannot use a valid finding snapshot to mask invalid base scores", () => {
+  const base = JSON.parse(saveBase());
+  const page = Object.values(base.pages)[0] as { overall: unknown };
+  page.overall = "unmeasured";
+  const actual = run(envelope(audit), {
+    ...policy,
+    "INPUT_FAIL-ON-REGRESSION": "true",
+  }, JSON.stringify(base));
+  assert.equal(actual.status, 1, actual.log);
+  assert.match(actual.log, /invalid scores/i);
+  assert.doesNotMatch(actual.log, /Running: npx/);
+  assert.equal(actual.outputs, "");
+  assert.equal(actual.baseline, "{}");
+});
+
+test("a PR comparison still fails on a base commit baseline without scores or findings", () => {
+  const legacy = { version: 1, updated: "", pages: { [url.toLowerCase()]: { issues_count: 0 } } };
+  for (const comparison of ["report", "fail-on-new-critical"]) {
+    const actual = run(envelope(audit), { "INPUT_FINDING-COMPARISON": comparison }, JSON.stringify(legacy));
+    assert.equal(actual.status, 1, actual.log);
+    assert.match(actual.log, /Missing or incomplete findings/);
+    assert.doesNotMatch(actual.log, /Running: npx/);
+  }
+});
+
+test("a PR cannot publish resolved findings when a required score is missing", () => {
+  const actual = run(envelope({ ...audit, issues: [], scores: {} }), {
+    ...policy,
+    "INPUT_FAIL-ON-REGRESSION": "true",
+  }, saveBase());
+  assert.equal(actual.status, 1, actual.log);
+  assert.match(actual.log, /complete, measured score/);
+  assert.equal(actual.outputs, "");
+  assert.equal(actual.summary, "");
+  assert.equal(actual.baseline, "{}");
+});
+
+test("a PR adding a repeated critical finding fails against the base commit", () => {
+  const actual = run(
+    envelope({
+      ...audit,
+      scores: { overall: 78 },
+      issues: [{ ...issue, selector: "#post" }, issue],
+    }),
+    policy,
+    saveBase(),
+  );
+  assert.equal(actual.status, 1, actual.log);
+  assert.match(actual.log, /1 new critical/);
+  assert.match(actual.summary, /1 new, 0 resolved, 1 unchanged,/);
+  assert.match(actual.summary, /Missing name/);
+  assert.match(actual.outputs, /"delta":-3/);
+  assert.equal(actual.baseline, "{}");
+});
+
+test("a PR removing a finding passes and names the resolved issue", () => {
+  const actual = run(envelope({ ...audit, issues: [] }), policy, saveBase());
+  assert.equal(actual.status, 0, actual.log);
+  assert.match(actual.summary, /0 new, 1 resolved, 0 unchanged,/);
+  assert.match(actual.summary, /Resolved.*Missing name/);
+});
+
+test("a renamed control is unchanged, and report mode does not gate additions", () => {
+  const base = saveBase();
+  const actual = run(
+    envelope({ ...audit, issues: [{ ...issue, selector: "#renamed" }] }),
+    policy,
+    base,
+  );
+  assert.equal(actual.status, 0, actual.log);
+  assert.match(actual.summary, /0 new, 0 resolved, 1 unchanged,/);
+  const added = run(
+    envelope({ ...audit, issues: [issue, issue] }),
+    { ...policy, "INPUT_FINDING-COMPARISON": "report" },
+    base,
+  );
+  assert.equal(added.status, 0, added.log);
+  assert.match(added.summary, /1 new, /);
+});
+
+test("strict comparison cannot pass without matching, complete evidence", () => {
+  const base = saveBase();
+  for (const [result, source] of [
+    [audit, "{}"],
+    [{ ...audit, total_issues: 2 }, base],
+    [{ ...audit, metadata: { partial: true } }, base],
+    [{ ...audit, mode: "deep" }, base],
+  ] as const) {
+    const actual = run(envelope(result), policy, source);
+    assert.equal(actual.status, 1, actual.log);
+    assert.doesNotMatch(actual.summary, /1 resolved/);
+  }
+});
+
+for (const previous of ["absent", "warning"] as const) {
+  test(`padded critical severity fails comparison after ${previous}`, () => {
+    const saved = run(
+      envelope({ ...audit, issues: previous === "absent" ? [] : [{ ...issue, severity: previous }] }),
+      { ...policy, "INPUT_UPDATE-BASELINE": "true" },
+    );
+    assert.ok(saved.baseline);
+    const result = envelope({ ...audit, issues: [{ ...issue, severity: " CRITICAL " }] });
+    const actual = run(result, policy, saved.baseline);
+    assert.equal(actual.status, 1, actual.log);
+    assert.match(actual.outputs, /"newCritical":1/);
+    assert.match(actual.outputs, /critical-count<<[^\n]+\n1\n/);
+    assert.ok(actual.outputs.includes(JSON.stringify(result)));
+    assert.match(actual.summary, /Critical<\/td><td>1<\/td>/);
+  });
+}
+
+function withLegacySeverity(severity: string) {
+  const base = JSON.parse(saveBase());
+  const page = Object.values(base.pages)[0] as { findings: { issues: { severity: string }[] } };
+  page.findings.issues[0].severity = severity;
+  return JSON.stringify(base);
+}
+
+test("a blank severity in a legacy baseline cannot produce a verdict", () => {
+  const actual = run(envelope(audit), policy, withLegacySeverity("   "));
+  assert.equal(actual.status, 1, actual.log);
+  assert.doesNotMatch(actual.outputs, /finding-counts<</);
+});
+
+test("a padded critical severity in a legacy baseline remains unchanged", () => {
+  const actual = run(envelope(audit), policy, withLegacySeverity(" CRITICAL "));
+  assert.equal(actual.status, 0, actual.log);
+  assert.match(actual.outputs, /"unchanged":1/);
+  assert.match(actual.outputs, /"newCritical":0/);
+});
+
+test("the new-critical check also catches severity escalation", () => {
+  const saved = run(
+    envelope({ ...audit, issues: [{ ...issue, severity: "warning" }] }),
+    { ...policy, "INPUT_UPDATE-BASELINE": "true" },
+  );
+  assert.ok(saved.baseline);
+  const actual = run(envelope(audit), policy, saved.baseline);
+  assert.equal(actual.status, 1, actual.log);
+  assert.match(actual.outputs, /"regressed":1/);
+  assert.match(actual.outputs, /"newCritical":1/);
+});
+
+test("a missing base commit cannot fall back to the checkout or start a scan", () => {
+  const actual = run(envelope(audit), {
+    ...policy,
+    GITHUB_EVENT_NAME: "pull_request",
+  });
+  assert.equal(actual.status, 1, actual.log);
+  assert.doesNotMatch(actual.log, /Running: npx/);
+});
+
+const linked = { ...policy, "INPUT_COMPARISON-LINK": "true" };
+
+test("links the stored job pair without sending findings or the target in the link", () => {
+  const saved = saveBase();
+  const actual = run(
+    envelope({ ...audit, job_id: "job-current", issues: [] }),
+    linked,
+    saved,
+  );
+  assert.equal(actual.status, 0, actual.log);
+  const link = "https://vertaaux.ai/reports/job-current?baseline=fixture-1";
+  assert.ok(actual.outputs.includes("report-url<<"));
+  assert.match(
+    actual.outputs,
+    /report-url<<[^\n]+\nhttps:\/\/vertaaux.ai\/reports\/job-current\n/,
+  );
+  assert.match(
+    actual.outputs,
+    /comparison-url<<[^\n]+\nhttps:\/\/vertaaux.ai\/reports\/job-current\?baseline=fixture-1\n/,
+  );
+  assert.ok(actual.summary.includes(link));
+});
+
+test("old snapshots, identical jobs and invalid references never manufacture a comparison URL", () => {
+  const saved = saveBase();
+  const parsed = JSON.parse(saved);
+  const entry = Object.values(parsed.pages)[0] as {
+    findings: { jobId?: string };
+  };
+  const current = envelope({ ...audit, job_id: "job-current" });
+  for (const id of [undefined, "job-current", "other?name=value"]) {
+    entry.findings.jobId = id;
+    const actual = run(current, linked, JSON.stringify(parsed));
+    assert.equal(actual.status, 0, actual.log);
+    assert.doesNotMatch(actual.outputs, /comparison-url<</);
+    assert.doesNotMatch(actual.summary, /\?baseline=/);
+  }
+});
+
+test("should not emit a comparison URL unless comparison-link is true", () => {
+  const actual = run(
+    envelope({ ...audit, job_id: "job-current", issues: [] }),
+    policy,
+    saveBase(),
+  );
+  assert.doesNotMatch(actual.outputs, /comparison-url<</);
+});
+
+test("should not link the comparison in the summary by default", () => {
+  const actual = run(
+    envelope({ ...audit, job_id: "job-current", issues: [] }),
+    policy,
+    saveBase(),
+  );
+  assert.doesNotMatch(actual.summary, /\?baseline=/);
+});
+
+test("should reject an invalid comparison-link value before starting a scan", () => {
+  const actual = run(
+    envelope({ ...audit, job_id: "job-current" }),
+    { ...policy, "INPUT_COMPARISON-LINK": "yes" },
+    saveBase(),
+  );
+  assert.doesNotMatch(actual.log, /Running: npx/);
+});
+
+test("reordering repeated findings does not trip the new-critical gate", () => {
+  const low = { ...issue, severity: "low" };
+  const saved = run(
+    envelope({ ...audit, issues: [low, issue] }),
+    { ...policy, "INPUT_UPDATE-BASELINE": "true" },
+  );
+  assert.ok(saved.baseline);
+  const reordered = run(envelope({ ...audit, issues: [issue, low] }), policy, saved.baseline);
+  assert.equal(reordered.status, 0, reordered.log);
+  assert.match(reordered.outputs, /"unchanged":2/);
+  assert.match(reordered.outputs, /"newCritical":0/);
+
+  const escalated = run(envelope({ ...audit, issues: [issue, issue] }), policy, saved.baseline);
+  assert.equal(escalated.status, 1, escalated.log);
+  assert.match(escalated.outputs, /"newCritical":1/);
+});

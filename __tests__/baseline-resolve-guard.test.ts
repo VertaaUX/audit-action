@@ -23,6 +23,46 @@ describe("baseline.ts resolveBaselinePath guard", () => {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
   });
 
+  it("loadBaseline refuses a committed symlink that points outside the checkout", () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "audit-action-outside-"));
+    try {
+      fs.writeFileSync(path.join(outside, "secret.json"), "{}");
+      fs.symlinkSync(path.join(outside, "secret.json"), path.join(tmpRepo, "linked-baseline.json"));
+
+      assert.throws(() => loadBaseline("linked-baseline.json"), /through a symlink/);
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("saveBaseline refuses to write through a symlinked directory", () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "audit-action-outside-"));
+    try {
+      fs.symlinkSync(outside, path.join(tmpRepo, "linked-dir"));
+
+      assert.throws(
+        () => saveBaseline("linked-dir/baseline.json", "https://example.com", { overall: 90 }, 0),
+        /through a symlink/
+      );
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("saveBaseline refuses to write through a dangling symlink", () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "audit-action-outside-"));
+    try {
+      fs.symlinkSync(path.join(outside, "created.json"), path.join(tmpRepo, "dangling-baseline.json"));
+
+      assert.throws(
+        () => saveBaseline("dangling-baseline.json", "https://example.com", { overall: 90 }, 0),
+        /through a symlink/
+      );
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
   it("loadBaseline rejects an absolute path that escapes cwd", () => {
     assert.throws(
       () => loadBaseline("/etc/passwd"),

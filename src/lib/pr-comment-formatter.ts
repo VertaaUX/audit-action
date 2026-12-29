@@ -1,5 +1,5 @@
 /**
- * PR comment formatter (Phase 112 / ECO-04).
+ * PR comment formatter (Phase 112 / ECO-04; emoji swap DEVX-04 D-16).
  *
  * Pure function that converts an audit (+ optional baseline comparison +
  * optional policy config) into a GitHub PR-comment markdown artifact. Shared
@@ -14,6 +14,13 @@
  * marker strings without regenerating the golden fixture in
  * `__tests__/lib/pr-comment-formatter.golden.md`.
  */
+
+import { SEVERITY_EMOJI, OVERALL_PASS_EMOJI } from "./summary-builder.js";
+import { escapeInlineMarkdown, safeLinkTarget } from "./sanitize-markdown.js";
+
+// Re-export shared emoji constants so both the PR comment and the Job Summary
+// consumers can import from one place (DEVX-04 D-16, RESEARCH Pattern 6).
+export { SEVERITY_EMOJI, OVERALL_PASS_EMOJI };
 
 export interface PrCommentScores {
   overall?: number;
@@ -65,6 +72,19 @@ export interface PrCommentAudit {
 // Comment marker for finding existing comments
 export const PR_COMMENT_MARKER = "<!-- vertaaux-audit-comment -->";
 
+/**
+ * Return the severity emoji for a given severity string (D-16).
+ * Exported so both PR comment and Job Summary consumers share the same icon.
+ */
+export function formatStatusIcon(severity: string): string {
+  const normalized = severity.toLowerCase();
+  if (normalized === "critical") return SEVERITY_EMOJI.critical;
+  if (normalized === "high") return SEVERITY_EMOJI.high;
+  if (normalized === "medium") return SEVERITY_EMOJI.medium;
+  if (normalized === "low") return SEVERITY_EMOJI.low;
+  return SEVERITY_EMOJI.info;
+}
+
 function formatDelta(delta: number | undefined): string {
   if (delta === undefined || delta === null) return "—";
   if (delta > 0) return `+${delta}`;
@@ -85,16 +105,25 @@ function getScoreStatus(
 
 interface GroupedIssues {
   critical: PrCommentIssue[];
+  high: PrCommentIssue[];
+  medium: PrCommentIssue[];
   warning: PrCommentIssue[];
+  low: PrCommentIssue[];
   info: PrCommentIssue[];
 }
 
 function groupIssuesBySeverity(issues: PrCommentIssue[]): GroupedIssues {
-  const grouped: GroupedIssues = { critical: [], warning: [], info: [] };
+  const grouped: GroupedIssues = { critical: [], high: [], medium: [], warning: [], low: [], info: [] };
   for (const issue of issues) {
-    const severity = (issue.severity ?? "info").toLowerCase();
+    const severity = (issue.severity ?? "info").trim().toLowerCase();
     if (severity === "critical" || severity === "error") {
       grouped.critical.push(issue);
+    } else if (severity === "high") {
+      grouped.high.push(issue);
+    } else if (severity === "medium") {
+      grouped.medium.push(issue);
+    } else if (severity === "low") {
+      grouped.low.push(issue);
     } else if (severity === "warning" || severity === "warn") {
       grouped.warning.push(issue);
     } else {
@@ -105,8 +134,8 @@ function groupIssuesBySeverity(issues: PrCommentIssue[]): GroupedIssues {
 }
 
 function formatIssue(issue: PrCommentIssue): string {
-  const id = issue.id ? `**[${issue.id}]** ` : "";
-  const title = issue.title ?? issue.description ?? "Unknown issue";
+  const id = issue.id ? `**[${escapeInlineMarkdown(issue.id)}]** ` : "";
+  const title = escapeInlineMarkdown(issue.title ?? issue.description ?? "Unknown issue");
   return `- ${id}${title}`;
 }
 
@@ -134,7 +163,7 @@ function determineOverallStatus(
   }
 
   if (config.failOnRegression && comparison?.hasRegression) return "fail";
-  if (comparison?.hasRegression) return "warn";
+  if (comparison?.hasRegression || (config.failOnRegression && comparison?.isNewPage)) return "warn";
   return "pass";
 }
 
@@ -161,8 +190,14 @@ export function formatPrComment(
       : overallStatus === "warn"
         ? "Warning"
         : "Failed";
+
+  // D-16: emoji palette (replaces ASCII V/!/X at lines 165, 185).
   const statusIcon =
-    overallStatus === "pass" ? "V" : overallStatus === "warn" ? "!" : "X";
+    overallStatus === "pass"
+      ? OVERALL_PASS_EMOJI
+      : overallStatus === "warn"
+        ? SEVERITY_EMOJI.high
+        : SEVERITY_EMOJI.critical;
 
   const scoreRows: string[] = [];
   const addScoreRow = (
@@ -177,14 +212,15 @@ export function formatPrComment(
     const deltaArrow =
       delta !== undefined && delta !== 0 ? (delta > 0 ? "up" : "down") : "same";
     const status = getScoreStatus(score, threshold, delta);
+    // D-16: emoji palette (replaces ASCII V/!/X at lines 181-186).
     const statusChar =
       status === "pass"
-        ? "V"
+        ? OVERALL_PASS_EMOJI
         : status === "warn"
-          ? "!"
+          ? SEVERITY_EMOJI.high
           : status === "fail"
-            ? "X"
-            : "-";
+            ? SEVERITY_EMOJI.critical
+            : "—";
     scoreRows.push(
       `| ${category} | ${score} | ${threshold ?? "-"} | ${deltaArrow === "up" ? "^" : deltaArrow === "down" ? "v" : "-"} ${deltaStr} | ${statusChar} |`,
     );
@@ -210,23 +246,26 @@ export function formatPrComment(
   );
   addScoreRow("Clarity", scores.clarity, thresholds.clarity, comparison?.clarity);
 
-  const totalIssues = issues.length;
-  const issuesSummary = `${totalIssues} total: ${grouped.critical.length} critical, ${grouped.warning.length} warnings, ${grouped.info.length} info`;
+  // Preserve the three legacy counts for older inputs and empty reports.
+  // Show each additional severity only when the audit contains it.
+  const groups = [
+    ["Critical", grouped.critical, SEVERITY_EMOJI.critical],
+    ["High", grouped.high, SEVERITY_EMOJI.high],
+    ["Medium", grouped.medium, SEVERITY_EMOJI.medium],
+    ["Warnings", grouped.warning, SEVERITY_EMOJI.high],
+    ["Low", grouped.low, SEVERITY_EMOJI.low],
+    ["Info", grouped.info, SEVERITY_EMOJI.info],
+  ] as const;
+  const counts = groups
+    .filter(([label, items]) => items.length || label === "Critical" || label === "Warnings" || label === "Info")
+    .map(([label, items]) => `${items.length} ${label.toLowerCase()}`);
+  const issuesSummary = `${issues.length} total: ${counts.join(", ")}`;
 
   let issuesContent = "";
-  if (grouped.critical.length > 0) {
-    issuesContent += `\n#### Critical (${grouped.critical.length})\n`;
-    issuesContent += grouped.critical.map(formatIssue).join("\n");
-    issuesContent += "\n";
-  }
-  if (grouped.warning.length > 0) {
-    issuesContent += `\n#### Warnings (${grouped.warning.length})\n`;
-    issuesContent += grouped.warning.map(formatIssue).join("\n");
-    issuesContent += "\n";
-  }
-  if (grouped.info.length > 0) {
-    issuesContent += `\n#### Info (${grouped.info.length})\n`;
-    issuesContent += grouped.info.map(formatIssue).join("\n");
+  for (const [label, items, icon] of groups) {
+    if (!items.length) continue;
+    issuesContent += `\n#### ${icon} ${label} (${items.length})\n`;
+    issuesContent += items.map(formatIssue).join("\n");
     issuesContent += "\n";
   }
 
@@ -238,19 +277,20 @@ export function formatPrComment(
 `;
   } else if (comparison?.isNewPage) {
     regressionBanner = `
-> **Note:** New page - no baseline available. This result will become the baseline.
+> **Note:** Regression check skipped. No baseline is available for this page.
 
 `;
   }
 
-  const finalReportUrl =
-    reportUrl ?? (jobId ? `https://vertaaux.ai/reports/${jobId}` : null);
+  const finalReportUrl = safeLinkTarget(
+    reportUrl ?? (jobId ? `https://vertaaux.ai/reports/${encodeURIComponent(jobId)}` : null),
+  );
 
   return `${PR_COMMENT_MARKER}
 ## VertaaUX Audit Results
 
-**URL:** ${url}
-**Mode:** ${mode} | **Status:** ${statusIcon} ${statusText}
+**URL:** ${escapeInlineMarkdown(url)}
+**Mode:** ${escapeInlineMarkdown(mode)} | **Status:** ${statusIcon} ${statusText}
 
 ${regressionBanner}### Scores
 

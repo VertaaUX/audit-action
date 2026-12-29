@@ -70,6 +70,80 @@ jobs:
           echo "Regression: ${{ steps.audit.outputs.regression-detected }}"
 ```
 
+## Upgrading from v1.0.4 or earlier
+
+**Checks that were always green can now fail.** Up to v1.0.4 the Action never
+read the CLI's results. It logged `Overall Score: N/A` and `Issues: 0`, and it
+passed every completed audit, whatever `threshold`, `thresholds`,
+`fail-on-critical` or `fail-on-regression` said. The gates now use the real
+scores and findings. With no settings at all, a page with a critical finding
+fails. Read the error to see why a check turned red:
+
+- It names a score below a threshold or a number of critical issues: the page has
+  that problem, and most likely had it before the upgrade.
+- It starts with "Cannot evaluate": the Action could not judge the page, for
+  example because the audit was partial. This says nothing about the page's
+  quality. See "Other changes to check" below.
+
+**To see results without failing on them**, use report-only mode: set
+`fail-on-critical: false`, leave out `threshold` and `thresholds`, and keep
+`fail-on-regression`, `finding-comparison` and `update-baseline` off. Check that
+`.vertaaux.yml` does not set thresholds or `fail_on_regression` either. The
+scores, job summary and PR comment still appear, also for a partial audit. The
+step still fails if a setting is invalid or the audit returns no usable result.
+
+```yaml
+- uses: vertaaux/audit-action@v1
+  with:
+    url: https://example.com
+    api-key: ${{ secrets.VERTAAUX_API_KEY }}
+    fail-on-critical: false
+```
+
+**Baselines written by v1.0.4 or earlier hold no scores.** The Action treats
+such a page as having no baseline and logs a warning. To recreate it, run the
+Action once with `update-baseline: true` on a trusted branch and commit the
+file. The new entry is written only if the check passes. With
+`fail-on-regression: true` and no update, the run fails until you do this. An
+entry with an invalid score still stops the run.
+
+**Other changes to check:**
+
+- A partial audit now fails the critical check and any score threshold. An audit
+  is partial when some checks timed out or failed. The failure does not mean that
+  the page has a critical finding, only that the Action cannot rule one out. Run
+  the workflow again. If it keeps happening, use report-only mode.
+- If the page blocks the scan, the audit itself fails. The step then stops with
+  "CLI execution failed" and the reason, also in report-only mode.
+- A finding with a severity label that the Action does not know also fails the
+  critical check. Some plans hide such findings, see
+  [Accounts that see some of the findings](#accounts-that-see-some-of-the-findings).
+- Invalid settings stop the run before the audit. Earlier versions ignored
+  unknown score categories, unknown or malformed `.vertaaux.yml` settings and a
+  missing `config-file`. They read `threshold: 70%` as 70, and ignored a value
+  such as `70%` under `thresholds`. Write plain numbers.
+- A top-level `threshold` in `.vertaaux.yml` is now enforced as the overall
+  minimum. Earlier versions ignored it.
+- The Action writes a job summary with the score and the number of findings per
+  severity.
+- `fail_on_critical` and `fail_on_regression` in `.vertaaux.yml` now apply when
+  the workflow leaves out the matching input. Before, the input defaults
+  always won.
+- A failed check no longer updates the baseline.
+- The Action runs CLI 0.8.3, a fixed version, from an empty temporary directory.
+  Earlier versions ran whichever CLI npm selected, from your checkout. The CLI
+  no longer sees files in the checkout, such as a project `.npmrc` or its own
+  settings in `.vertaaux.yml`. Put npm registry settings in the user-level
+  npm configuration.
+- The Action uses the GitHub Actions Node.js 24 runtime. Self-hosted runners need
+  runner version
+  [2.327.1](https://github.com/actions/runner/releases/tag/v2.327.1) or newer.
+  Node.js 24 does not run on macOS 13.4 or older, and 32-bit ARM is not
+  supported. See
+  [GitHub's notice](https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/).
+- The CLI runs with the Node.js on the workflow's `PATH`, which must be version
+  20 or newer.
+
 ## Inputs
 
 | Input | Description | Required | Default |
@@ -78,18 +152,40 @@ jobs:
 | `api-key` | VertaaUX API key | Yes | - |
 | `github-token` | GitHub token for PR comments | No | `${{ github.token }}` |
 | `mode` | Audit mode (`basic`, `standard`, `deep`) | No | `basic` |
-| `wait` | Wait for audit completion | No | `true` |
+| `wait` | Kept for compatibility. The Action always waits, and `false` only logs a warning | No | `true` |
 | `timeout` | Wait timeout in milliseconds | No | `120000` |
 | `threshold` | Overall score threshold (fail if below) | No | - |
 | `thresholds` | Per-category thresholds in YAML format | No | - |
 | `fail-on-critical` | Fail if critical issues found | No | `true` |
+| `finding-comparison` | Compare PR findings with the base commit. Choose `off`, `report` or `fail-on-new-critical` | No | `off` |
+| `comparison-link` | Link the full comparison report. The page returns 404 until the website enables it | No | `false` |
 | `fail-on-regression` | Fail if scores regress from baseline | No | `false` |
 | `comment-on-pr` | Post comment on pull request | No | `true` |
 | `update-baseline` | Update baseline file | No | `false` |
 | `baseline-file` | Path to baseline file | No | `.vertaaux-baseline.json` |
 | `config-file` | Path to `.vertaaux.yml` config file | No | - |
+| `upload-sarif` | Write a SARIF 2.1.0 file for your own tools. See [SARIF](#sarif) | No | `false` |
 
 ### Threshold Format
+
+A requested score threshold requires a measured score from a complete audit.
+The check fails if that score is missing, invalid, or outside 0–100, or if the
+audit is partial or blocked. A measured zero is valid. Without score thresholds,
+the other checks still run as configured.
+
+The default `fail-on-critical: true` check requires a complete audit and a known
+severity on every finding: `critical`, `high`, `medium`, `low` or `info`, or the
+older `error` and `warning`. Any other label fails the check. If a polled job
+returns just the first page of a longer list, or the audit reports partial or
+skipped checks, the Action fails before reporting a critical count. A reported
+total that matches the full list is accepted even when a client combined several
+pages. The Action never starts another scan to fill a missing page.
+
+Use scores from 0 to 100 for `overall`, `usability`, `accessibility` and
+`clarity`. Decimal minimums and quoted decimal numbers are supported. A score of
+80 fails a minimum of 80.5. The Action rejects unknown score categories,
+invalid values, malformed YAML and missing explicit config files before starting
+the audit. If neither default file exists, the workflow can still run.
 
 Per-category thresholds use YAML format:
 
@@ -99,6 +195,26 @@ thresholds: |
   accessibility: 80
   clarity: 65
 ```
+
+### Accounts that see some of the findings
+
+An account that uses prepaid credits without a paid plan gets up to three
+findings per category, and no low or info findings. A category that has critical
+findings always shows at least one, so `fail-on-critical` still fails when it
+should. The counts can be lower than the real number. When findings are hidden,
+the log, job summary and PR comment say that the counts cover visible findings
+only.
+
+- `finding-comparison` on pull requests fails when findings are hidden, because
+  a hidden finding would look resolved. Set it to `off`, or use a plan that shows
+  all findings.
+- `update-baseline: true` saves the scores but no findings. Score regression
+  checks work. A pull request comparison against that baseline fails.
+- If the API returns invalid data about hidden findings, `fail-on-critical` fails.
+- A finding with an unknown severity label is hidden, so the Action cannot check
+  it.
+- The overall score covers the categories your plan shows, so it can change when
+  the plan changes. Update the baseline after a plan change.
 
 ## Outputs
 
@@ -115,6 +231,8 @@ thresholds: |
 | `result-json` | Full JSON result |
 | `regression-detected` | Whether a score regression was detected |
 | `baseline-comparison` | JSON comparison to baseline |
+| `comparison-url` | Owner-only link for a comparison with two distinct stored job IDs. Set only when `comparison-link` is `true` |
+| `finding-counts` | JSON counts for comparable PR scans, including `added`, `resolved`, `unchanged`, `regressed`, `improved` and `newCritical` |
 
 ## PR Comments
 
@@ -127,9 +245,69 @@ When running on pull requests with `comment-on-pr: true`, the action posts a ric
 
 The comment is automatically updated on re-runs.
 
+## SARIF
+
+With `upload-sarif: true` the Action writes the findings to
+`vertaa-findings.sarif`, a SARIF 2.1.0 file, in the runner's temporary directory
+(`${{ runner.temp }}`). Use it with your own tools. Despite the name of the
+input, the Action does not upload the file. GitHub code scanning cannot show
+these findings yet, because they have no file location.
+
 ## Regression Detection
 
 The action supports regression detection by comparing current scores to a baseline file.
+
+### Comparing findings on pull requests
+
+This feature is opt-in. Use a version of the Action that includes the `finding-comparison` input. The workflow must serve the pull request at the same target URL and use the same audit mode as the baseline. A preview with a different hostname or path needs its own baseline.
+
+1. On the trusted base branch, set `finding-comparison: report` and `update-baseline: true`. Review the generated baseline before committing it. It contains the URL, finding titles, rule identifiers, severity and hashed selectors. Keep private page content out of public repositories. Continue using the same comparison setting when refreshing that baseline.
+2. Fetch the base commit in the PR checkout. For example, set `fetch-depth: 0` on your checkout step. The Action reads the committed baseline at the pull request's base SHA. It ignores edits to that file in the PR. If using a custom path, set `baseline-file` in the workflow.
+
+   The base SHA must be present in the local clone. `actions/checkout` fetches a single commit by default (`fetch-depth: 1`), which leaves the base SHA out, so the comparison fails with "Cannot read the baseline at the PR base commit". Use `fetch-depth: 0`, or a depth that reaches the base commit for your longest-lived pull requests. The Action never fetches it for you.
+
+   ```yaml
+   - uses: actions/checkout@v4
+     with:
+       fetch-depth: 0
+   ```
+3. Set the following inputs on the PR audit step to fail on newly critical findings while allowing existing critical findings.
+
+```yaml
+finding-comparison: fail-on-new-critical
+fail-on-critical: false
+```
+
+The existing `fail-on-critical: true` default still fails on any critical finding. The `report` option adds the comparison without introducing a severity gate. Both comparison options require a usable base snapshot and complete results. A missing baseline, truncated page of findings or incompatible scan fails the comparison. The Action does not run a second audit of the base branch.
+
+The job summary and PR comment show counts and up to 20 changes. An eight-character selector digest distinguishes repeated controls. A finding that becomes critical counts toward the new-critical gate. Resolved means the finding disappeared from this scan. Only a separate verification scan can confirm the fix.
+
+### Opening the full comparison
+
+The comparison link is off by default. The report page it points to is not
+available yet, so the link returns 404. Leave `comparison-link` off until the
+page is announced in the changelog.
+
+```yaml
+finding-comparison: report
+comparison-link: true
+```
+
+New finding baselines record the job ID alongside the snapshot. With
+`comparison-link: true` and two distinct valid job IDs, the PR comment,
+job summary and `comparison-url` output link to the full comparison.
+Without it, the Action never emits `comparison-url` or the link. The
+existing `report-url` output continues to point to the current job.
+Refresh an older baseline on the base branch to add the missing job
+reference.
+
+Sign in to VertaaUX as the API job owner before opening either link.
+The website reads the stored observations and never starts another audit.
+The page includes changes beyond the first 20 and the unchanged findings.
+It requires current API access and two complete, compatible observations
+for a comparison. It does not expose a public share. Missing, older
+unsupported or deleted jobs can leave the link unavailable even though
+the Action still has the committed snapshot.
 
 ### Baseline File
 
@@ -153,9 +331,16 @@ The baseline file (`.vertaaux-baseline.json`) tracks scores for each audited URL
 
 ### Updating Baseline
 
-The baseline is automatically updated when:
-- Running on main/master branch with `update_baseline_on_main: true` in config
-- Running with `update-baseline: true` input
+The Action updates the baseline when the `update-baseline` input is `true` and the
+check passes. To update it only on the main branch, set the input from the branch
+name:
+
+```yaml
+update-baseline: ${{ github.ref == 'refs/heads/main' }}
+```
+
+`update_baseline_on_main: true` in `.vertaaux.yml` has no effect, see
+[Config File](#config-file).
 
 **Important:** The action updates the file but doesn't commit it. Add a commit step:
 
@@ -180,8 +365,17 @@ The baseline is automatically updated when:
 ### Regression Behavior
 
 - **Default:** Regression shows as warning but doesn't fail the check
-- **Strict:** Set `fail-on-regression: true` to fail on any regression
-- **Threshold:** Configure `regression_threshold` in config to allow small fluctuations
+- **Strict:** Set `fail-on-regression: true` to fail when a drop exceeds the tolerance
+- **Threshold:** The default tolerance is 5 points. Set `regression_threshold: 0` to detect any drop.
+
+On a first run or a new URL, the Action reports that the regression check was
+skipped (`isNewPage: true`). The other gates still run. To establish a baseline,
+set `update-baseline: true` on a trusted branch and commit the resulting file.
+
+For a strict check or an update, an unreadable baseline or invalid stored scores
+stop the run before the audit. Every recorded category needs a complete current
+measurement. A failed gate leaves the old baseline intact. A requested update
+also fails if the new results cannot be saved.
 
 ## Config File
 
@@ -201,15 +395,13 @@ thresholds:
 # Behavior options
 fail_on_critical: true
 fail_on_regression: false
-regression_threshold: 5     # Points drop to trigger warning
+regression_threshold: 5     # Allow a drop of up to 5 points
 
 # Comment options
-comment_on_pr: true
 update_existing_comment: true
 
 # Baseline options
 baseline_file: .vertaaux-baseline.json
-update_baseline_on_main: true
 ```
 
 Then reference it (or just place it at `.vertaaux.yml` for auto-detection):
@@ -222,7 +414,27 @@ Then reference it (or just place it at `.vertaaux.yml` for auto-detection):
     config-file: .vertaaux.yml
 ```
 
-Workflow inputs override config file settings.
+Explicit workflow inputs override the corresponding thresholds and failure
+switches in the file. The CLI's `threshold` is also accepted as an alternative
+to `thresholds.overall` in the same file. Use only one of those two keys there.
+Keep CLI settings in the shared file, and use the Action keys above for its
+gates. Unknown top-level settings cause a configuration error.
+
+Three settings are accepted in the file but have no effect, because the matching
+workflow input has a default that always wins. Set the input in the workflow
+instead:
+
+| In `.vertaaux.yml` (no effect) | Workflow input | Default |
+|---|---|---|
+| `mode` | `mode` | `basic` |
+| `comment_on_pr` | `comment-on-pr` | `true` |
+| `update_baseline_on_main` | `update-baseline` | `false` |
+
+When a workflow omits the failure switches, the Action now respects
+`fail_on_critical` and `fail_on_regression` in the checked-out file. Without
+those settings the defaults remain true and false respectively. If contributors
+can edit that file, set mandatory gates explicitly in the trusted workflow,
+including `fail-on-critical: true` and any required score minimums.
 
 ## Obtaining an API Key
 
@@ -233,11 +445,18 @@ Workflow inputs override config file settings.
 
 ## Audit Modes
 
-| Mode | Description | Recommended For |
-|------|-------------|-----------------|
-| `basic` | Quick scan of key pages | PR previews, frequent runs |
-| `standard` | Comprehensive single-page audit | Most use cases |
-| `deep` | Multi-page crawl with full analysis | Release validation |
+Every mode audits only the URL that you give, with the same checks. The mode sets
+how long the audit may take before it fails.
+
+| Mode | Time limit | Use it for |
+|------|------------|------------|
+| `basic` | 60 seconds | Most pages |
+| `standard` | 90 seconds | Pages that reach the `basic` limit |
+| `deep` | 120 seconds | Large or slow pages |
+
+A longer limit does not add checks, and it does not prevent a partial audit. To
+audit more pages, add a step for each URL. A pull request comparison with
+`finding-comparison` needs the same mode as the baseline.
 
 ## Threshold Behavior
 
@@ -247,13 +466,14 @@ The action fails (sets check to failed) when ANY of these conditions are met:
 - Any category score below its threshold in `thresholds`
 - Critical issues found (if `fail-on-critical: true`)
 - Score regression detected (if `fail-on-regression: true`)
+- The audit is partial, and the critical check or a score threshold is on
 
 ## Troubleshooting
 
 ### Authentication Errors
 
 ```
-Error: VERTAAUX_API_KEY is required
+Error: Input required and not supplied: api-key
 ```
 
 Ensure your API key is set in repository secrets and passed to the action.
@@ -264,7 +484,8 @@ Ensure your API key is set in repository secrets and passed to the action.
 Error: Timed out waiting for audit
 ```
 
-Increase the `timeout` value or use `mode: basic` for faster audits.
+The Action stopped waiting. Increase the `timeout` value. If the audit itself ran
+out of time, use `mode: standard` or `mode: deep`, which allow more time.
 
 ### PR Comment Not Appearing
 
@@ -287,7 +508,7 @@ env:
 | Issue | Solution |
 |-------|----------|
 | 401 Unauthorized | Check API key is valid and not expired |
-| Timeout | Increase timeout or use lighter mode |
+| Timeout | See [Timeout Errors](#timeout-errors) |
 | URL not accessible | Ensure URL is publicly accessible |
 | Score below threshold | Review report and fix issues |
 | No PR comment | Check github-token is provided |
@@ -349,6 +570,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The baseline is stored per URL, so audit the same URL on main and in
+      # pull requests.
       - name: Run UX Audit
         uses: vertaaux/audit-action@v1
         with:
@@ -357,14 +580,7 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           comment-on-pr: true
           threshold: 75
-
-      - name: Update baseline on main
-        if: github.ref == 'refs/heads/main'
-        uses: vertaaux/audit-action@v1
-        with:
-          url: https://example.com
-          api-key: ${{ secrets.VERTAAUX_API_KEY }}
-          update-baseline: true
+          update-baseline: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Commit baseline
         if: github.ref == 'refs/heads/main'
@@ -379,3 +595,18 @@ jobs:
 ## License
 
 MIT
+
+## Development
+
+Use Node.js 24.24.0 or a newer 24.x.
+
+```bash
+npm ci
+npm run lint
+npm test
+```
+
+`npm test` runs the `*.test.ts` files with the Node.js test runner and the
+`*.vitest.ts` files with Vitest. Several of them run the bundle in `dist/`
+against local fixtures, without network access. [RELEASING.md](RELEASING.md)
+explains how `dist/` is built, and [CHANGELOG.md](CHANGELOG.md) lists the changes.

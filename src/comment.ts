@@ -41,8 +41,10 @@ export function formatComment(
   result: AuditResult,
   comparison: BaselineComparison | null,
   config: CommentConfig,
+  appendix?: string,
 ): string {
-  return formatPrComment(result, comparison, config);
+  const comment = formatPrComment(result, comparison, config);
+  return appendix ? `${comment}\n${appendix}\n` : comment;
 }
 
 /**

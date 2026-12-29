@@ -1,0 +1,42 @@
+{
+  "meta": {
+    "version": "0.8.3",
+    "timestamp": "2026-12-29T12:03:31.870Z",
+    "command": "audit",
+    "args": [
+      "audit",
+      "https://example.com/crit",
+      "--mode",
+      "basic",
+      "--wait",
+      "--format",
+      "json",
+      "--timeout",
+      "120000"
+    ]
+  },
+  "data": {
+    "job_id": "job-crit",
+    "status": "completed",
+    "url": "https://example.com/crit",
+    "mode": "basic",
+    "progress": 100,
+    "scores": {
+      "overall": 90,
+      "accessibility": 90,
+      "usability": 90,
+      "clarity": 90
+    },
+    "issues": [
+      {
+        "id": "f1",
+        "ruleId": "r1",
+        "severity": "critical",
+        "category": "accessibility",
+        "title": "t1",
+        "description": "d",
+        "selector": "#e1"
+      }
+    ]
+  }
+}

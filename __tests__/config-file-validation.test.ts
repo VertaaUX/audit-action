@@ -1,10 +1,10 @@
-import { describe, it, before, after, beforeEach } from "node:test";
+import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { validateConfigFile, loadConfig } from "../src/config.js";
+import { validateConfigFile, loadConfig, mergeConfig, validateConfig } from "../src/config.js";
 
 describe("validateConfigFile", () => {
   it("accepts the default-style relative .yml path", () => {
@@ -119,9 +119,23 @@ describe("loadConfig (security: config-file)", () => {
     );
   });
 
-  it("returns empty config when no file exists at the validated path", () => {
-    const result = loadConfig(".vertaaux.yml");
-    assert.deepEqual(result, {});
+  it("refuses a committed .vertaaux.yml symlink that points outside the checkout", () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "audit-action-outside-"));
+    const link = path.join(tmpRepo, ".vertaaux.yml");
+    try {
+      fs.writeFileSync(path.join(outside, "secret.yml"), "fail_on_critical: false\n");
+      fs.symlinkSync(path.join(outside, "secret.yml"), link);
+
+      assert.throws(() => loadConfig(), /through a symlink/);
+    } finally {
+      fs.rmSync(link, { force: true });
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("defaults only when neither optional file exists", () => {
+    assert.deepEqual(loadConfig(), {});
+    assert.throws(() => loadConfig("missing.yml"), /not found/i);
   });
 
   it("loads a valid YAML file from a relative path", () => {
@@ -135,50 +149,63 @@ describe("loadConfig (security: config-file)", () => {
     assert.equal(result.regression_threshold, 7);
   });
 
-  it("does not echo file contents in the parse-error warning (env-leak mitigation)", () => {
-    // @actions/core writes warnings as `::warning::<msg>` to stdout in GHA
-    // mode. Intercept process.stdout.write for the duration of the call so
-    // we can assert what actually gets logged. This is the same channel a
-    // real Actions runner would surface to the workflow log.
-    const captured: string[] = [];
-    const originalWrite = process.stdout.write.bind(process.stdout);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (process.stdout as any).write = (
-      chunk: string | Uint8Array,
-      ...rest: unknown[]
-    ): boolean => {
-      const str = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf-8");
-      captured.push(str);
-      return originalWrite(chunk as string, ...(rest as []));
-    };
+  it("keeps YAML snippets out of configuration errors", () => {
+    const marker = "SYNTHETIC_PRIVATE_VALUE";
+    fs.writeFileSync(path.join(tmpRepo, "leaky.yml"), `thresholds: [${marker}`);
+    assert.throws(() => loadConfig("leaky.yml"), (error: Error) => {
+      assert.match(error.message, /leaky.yml/);
+      assert.ok(!error.message.includes(marker));
+      return true;
+    });
+  });
 
-    try {
-      // Write a "secret"-bearing file that is not valid YAML. /proc/self/environ
-      // uses NUL separators, which yaml.parse chokes on and would otherwise
-      // echo a snippet of in its error message — partially defeating the
-      // path-traversal mitigation for runner-resident secret stores.
-      const secretMarker = "GHP_TOKEN_THAT_MUST_NOT_LEAK_abc123def456";
-      fs.writeFileSync(
-        path.join(tmpRepo, "leaky.yml"),
-        `: ${secretMarker}\n: : :\n\t\t\t`,
-        "utf-8"
-      );
+  it("preserves CLI settings and applies the file's singular threshold", () => {
+    fs.writeFileSync(path.join(tmpRepo, "shared.yml"), "threshold: 80.5\nfailOn: error\noutput: {format: json}\n");
+    assert.equal(mergeConfig(loadConfig("shared.yml"), {}).thresholds.overall, 80.5);
+  });
+});
 
-      loadConfig("leaky.yml");
+describe("score gate input validation", () => {
+  it("isolates defaults across multiple invocations", () => {
+    const first = mergeConfig({}, { threshold: "99" });
+    const second = mergeConfig({}, {});
+    assert.deepEqual(second.thresholds, {});
+    assert.equal(first.thresholds.overall, 99);
+  });
 
-      // The warning channel must mention the path (operationally useful) but
-      // must not contain any byte from the file content.
-      const allOutput = captured.join("");
-      assert.ok(
-        allOutput.includes("Failed to parse config file at"),
-        "expected the path-only warning to fire"
-      );
-      assert.ok(
-        !allOutput.includes(secretMarker),
-        `warning leaked file content. Captured: ${JSON.stringify(allOutput)}`
-      );
-    } finally {
-      (process.stdout as { write: typeof originalWrite }).write = originalWrite;
-    }
+  it("keeps fractions and explicit zero while merging only supplied categories", () => {
+    const config = mergeConfig(
+      { thresholds: { usability: 75, overall: 95 } },
+      { threshold: "80.5", thresholds: 'accessibility: 0\nclarity: "70"' },
+    );
+    assert.deepEqual(config.thresholds, { overall: 80.5, usability: 75, accessibility: 0, clarity: 70 });
+  });
+
+  for (const value of ["eighty", "20%", "-5", "101", "Infinity", "0x10", "90.1.1"]) {
+    it(`rejects invalid single threshold ${value}`, () => {
+      assert.throws(() => mergeConfig({}, { threshold: value }), /threshold/i);
+    });
+  }
+
+  for (const value of ["[]", "false", "overall: .nan", "clarity: null", "usability: true",
+    "bad: 10", "overall: 10\noverall: 20", "accessibility: [80]", "overall: {}"]) {
+    it(`rejects unusable thresholds ${value}`, () => {
+      assert.throws(() => mergeConfig({}, { thresholds: value }), /threshold/i);
+    });
+  }
+
+  it("rejects conflicting overall minimums in a single config file", () => {
+    assert.throws(() => mergeConfig({ threshold: 70, thresholds: { overall: 80 } }, {}), /either threshold/);
+  });
+
+  it("rejects an invalid regression tolerance", () => {
+    assert.throws(() => mergeConfig({ regression_threshold: -1 }, {}), /regression_threshold/);
+  });
+
+  it("checks raw non-finite numbers in the final configuration too", () => {
+    const config = mergeConfig({}, {});
+    config.thresholds.overall = Number.NaN;
+    config.regressionThreshold = Number.POSITIVE_INFINITY;
+    assert.equal(validateConfig(config).length, 2);
   });
 });

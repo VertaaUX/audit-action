@@ -22,7 +22,7 @@ inputs:
     required: false
     default: 'basic'
   wait:
-    description: 'Wait for audit completion'
+    description: 'Kept for compatibility. The Action always waits for the audit'
     required: false
     default: 'true'
   timeout:
@@ -36,13 +36,19 @@ inputs:
     description: 'Per-category thresholds in YAML format (usability: 70, accessibility: 80)'
     required: false
   fail-on-critical:
-    description: 'Fail if critical issues found'
+    description: 'Fail on critical issues (defaults to true unless configured in the file)'
     required: false
-    default: 'true'
-  fail-on-regression:
-    description: 'Fail if score regresses from baseline'
+  finding-comparison:
+    description: 'Compare findings with the PR base commit (off, report, fail-on-new-critical)'
+    required: false
+    default: 'off'
+  comparison-link:
+    description: 'Link the full comparison report (true or false). The report page must be enabled on the website first'
     required: false
     default: 'false'
+  fail-on-regression:
+    description: 'Fail on score regression (defaults to false unless configured in the file)'
+    required: false
   comment-on-pr:
     description: 'Post comment on pull request'
     required: false
@@ -57,6 +63,10 @@ inputs:
   config-file:
     description: 'Path to .vertaaux.yml config file'
     required: false
+  upload-sarif:
+    description: 'Write a SARIF 2.1.0 file for your own tools. The Action does not upload it'
+    required: false
+    default: 'false'
 
 outputs:
   usability-score:
@@ -79,9 +89,13 @@ outputs:
     description: 'Full JSON result'
   regression-detected:
     description: 'Whether a score regression was detected'
+  comparison-url:
+    description: 'Owner-only comparison when both snapshots identify distinct stored jobs'
+  finding-counts:
+    description: 'JSON counts of new, resolved, unchanged and severity changes, when comparable'
   baseline-comparison:
     description: 'JSON comparison to baseline'
 
 runs:
-  using: 'node20'
+  using: 'node24'
   main: 'dist/index.js'

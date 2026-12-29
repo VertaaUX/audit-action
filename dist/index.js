@@ -2018,6 +2018,9 @@ class StreamHandler extends AsyncResource {
     this.body = body
     this.onInfo = onInfo || null
     this.throwOnError = throwOnError || false
+    // Set once the factory's writable is tracked: from then on its lifecycle
+    // owns the callback, which must not be invoked from onError.
+    this.responseStarted = false
 
     if (util.isStream(body)) {
       body.on('error', (err) => {
@@ -2096,12 +2099,16 @@ class StreamHandler extends AsyncResource {
         }
 
         this.callback = null
-        this.runInAsyncScope(callback, null, err || null, { opaque, trailers })
+        if (callback) {
+          this.runInAsyncScope(callback, null, err || null, { opaque, trailers })
+        }
 
         if (err) {
           abort()
         }
       })
+
+      this.responseStarted = true
     }
 
     res.on('drain', resume)
@@ -2145,7 +2152,7 @@ class StreamHandler extends AsyncResource {
     if (res) {
       this.res = null
       util.destroy(res, err)
-    } else if (callback) {
+    } else if (callback && !this.responseStarted) {
       this.callback = null
       queueMicrotask(() => {
         this.runInAsyncScope(callback, null, err, { opaque })
@@ -4086,11 +4093,77 @@ class Request {
     }
   }
 
-  onUpgrade (statusCode, headers, socket) {
+  /**
+   * @param {number|null} statusCode
+   * @param {Buffer[]|null} headers
+   * @param {import('node:stream').Duplex} socket
+   * @param {string} [statusText]
+   */
+  onUpgrade (statusCode, headers, socket, statusText = '') {
+    this.onFinally()
+
     assert(!this.aborted)
     assert(!this.completed)
 
-    return this[kHandler].onUpgrade(statusCode, headers, socket)
+    if (statusCode !== null) {
+      this.#publishUpgradeHeaders(statusCode, headers, statusText)
+    }
+
+    const result = this[kHandler].onUpgrade(statusCode, headers, socket)
+
+    if (!this.aborted) {
+      this.completed = true
+      if (statusCode !== null) {
+        this.#publishUpgradeTrailers()
+      }
+    }
+
+    return result
+  }
+
+  /**
+   * @param {number} statusCode
+   * @param {import('node:http2').IncomingHttpHeaders} headers
+   * @param {(headers: import('node:http2').IncomingHttpHeaders) => Buffer[]} parseHeaders
+   * @param {string} [statusText]
+   */
+  onUpgradeResponse (statusCode, headers, parseHeaders, statusText = '') {
+    assert(!this.aborted)
+    assert(this.completed)
+
+    if (channels.headers.hasSubscribers) {
+      this.#publishUpgradeHeaders(statusCode, parseHeaders(headers), statusText)
+    }
+    this.#publishUpgradeTrailers()
+  }
+
+  /**
+   * @param {Error} error
+   */
+  onUpgradeError (error) {
+    assert(!this.aborted)
+    assert(this.completed)
+
+    if (channels.error.hasSubscribers) {
+      channels.error.publish({ request: this, error })
+    }
+  }
+
+  /**
+   * @param {number} statusCode
+   * @param {Buffer[]} headers
+   * @param {string} statusText
+   */
+  #publishUpgradeHeaders (statusCode, headers, statusText) {
+    if (channels.headers.hasSubscribers) {
+      channels.headers.publish({ request: this, response: { statusCode, headers, statusText } })
+    }
+  }
+
+  #publishUpgradeTrailers () {
+    if (channels.trailers.hasSubscribers) {
+      channels.trailers.publish({ request: this, trailers: [] })
+    }
   }
 
   onComplete (trailers) {
@@ -4173,7 +4246,13 @@ function processHeader (request, key, val) {
       } else if (typeof val[i] === 'object') {
         throw new InvalidArgumentError(`invalid ${key} header`)
       } else {
-        arr.push(`${val[i]}`)
+        // Coerce primitives (and reject unsafe coercions such as functions
+        // with a crafted toString/Symbol.toPrimitive).
+        const str = `${val[i]}`
+        if (!isValidHeaderValue(str)) {
+          throw new InvalidArgumentError(`invalid ${key} header`)
+        }
+        arr.push(str)
       }
     }
     val = arr
@@ -4184,7 +4263,12 @@ function processHeader (request, key, val) {
   } else if (val === null) {
     val = ''
   } else {
+    // Coerce primitives (and reject unsafe coercions such as functions
+    // with a crafted toString/Symbol.toPrimitive).
     val = `${val}`
+    if (!isValidHeaderValue(val)) {
+      throw new InvalidArgumentError(`invalid ${key} header`)
+    }
   }
 
   if (headerName === 'host') {
@@ -5217,7 +5301,7 @@ function defaultFactory (origin, opts) {
 }
 
 class Agent extends DispatcherBase {
-  constructor ({ factory = defaultFactory, maxRedirections = 0, connect, ...options } = {}) {
+  constructor ({ factory = defaultFactory, maxRedirections = 0, connect, tls, ...options } = {}) {
     if (typeof factory !== 'function') {
       throw new InvalidArgumentError('factory must be a function.')
     }
@@ -5236,11 +5320,15 @@ class Agent extends DispatcherBase {
       connect = { ...connect }
     }
 
+    if (tls && typeof tls !== 'function') {
+      tls = { ...tls }
+    }
+
     this[kInterceptors] = options.interceptors?.Agent && Array.isArray(options.interceptors.Agent)
       ? options.interceptors.Agent
       : [createRedirectInterceptor({ maxRedirections })]
 
-    this[kOptions] = { ...util.deepClone(options), connect }
+    this[kOptions] = { ...util.deepClone(options), connect, tls }
     this[kOptions].interceptors = options.interceptors
       ? { ...options.interceptors }
       : undefined
@@ -5556,6 +5644,7 @@ const {
   RequestContentLengthMismatchError,
   ResponseContentLengthMismatchError,
   RequestAbortedError,
+  InvalidArgumentError,
   HeadersTimeoutError,
   HeadersOverflowError,
   SocketError,
@@ -5848,9 +5937,31 @@ class Parser {
   finish () {
     assert(currentParser === null)
     assert(this.ptr != null)
-    assert(!this.paused)
 
     const { llhttp } = this
+
+    // The peer closed the connection. If the body parser was paused by
+    // backpressure we must finish parsing before signalling EOF, otherwise
+    // llhttp_finish() would crash (it used to assert !paused) or report a
+    // half-parsed message. Backpressure is advisory here: onData keeps buffering
+    // delivered bytes into the response stream, so resume across pauses and
+    // drain whatever is still buffered on the socket. A Content-Length/chunked
+    // body reaches on_message_complete during execute(); an EOF-delimited body
+    // stays paused (its length is unknown) and is completed by llhttp_finish().
+    if (this.paused) {
+      let data
+      do {
+        llhttp.llhttp_resume(this.ptr)
+        this.paused = false
+        data = this.socket.read() || EMPTY_BUF
+        this.execute(data)
+      } while (this.paused && data.length > 0)
+
+      if (this.paused) {
+        llhttp.llhttp_resume(this.ptr)
+        this.paused = false
+      }
+    }
 
     let ret
 
@@ -5977,7 +6088,7 @@ class Parser {
   }
 
   onUpgrade (head) {
-    const { upgrade, client, socket, headers, statusCode } = this
+    const { upgrade, client, socket, headers, statusCode, statusText } = this
 
     assert(upgrade)
     assert(client[kSocket] === socket)
@@ -6012,9 +6123,10 @@ class Parser {
     client.emit('disconnect', client[kUrl], [client], new InformationalError('upgrade'))
 
     try {
-      request.onUpgrade(statusCode, headers, socket)
-    } catch (err) {
-      util.destroy(socket, err)
+      request.onUpgrade(statusCode, headers, socket, statusText)
+    } catch (error) {
+      util.errorRequest(client, request, error)
+      util.destroy(socket, error)
     }
 
     client[kResume]()
@@ -6271,8 +6383,6 @@ async function connectH1 (client, socket) {
   socket[kParser] = new Parser(client, socket, llhttpInstance)
 
   addListener(socket, 'error', function (err) {
-    assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID')
-
     const parser = this[kParser]
 
     // On Mac OS, we get an ECONNRESET even if there is a full body to be forwarded
@@ -6421,7 +6531,7 @@ async function connectH1 (client, socket) {
 
 function clearIdleSocketValidation (socket) {
   if (socket[kIdleSocketValidationTimeout]) {
-    clearTimeout(socket[kIdleSocketValidationTimeout])
+    clearImmediate(socket[kIdleSocketValidationTimeout])
     socket[kIdleSocketValidationTimeout] = null
   }
 
@@ -6430,15 +6540,23 @@ function clearIdleSocketValidation (socket) {
 
 function scheduleIdleSocketValidation (client, socket) {
   socket[kIdleSocketValidation] = 1
-  socket[kIdleSocketValidationTimeout] = setTimeout(() => {
+  // Yield to the check phase (after poll) so unsolicited bytes / FIN / RST
+  // already pending on this idle keep-alive socket are processed before the
+  // next request is written (GHSA-35p6-xmwp-9g52).
+  //
+  // setTimeout(0) pays Node's ~1ms timer floor on every sequential reuse
+  // (#5493). setImmediate avoids that, but an *unref'd* Immediate lets poll
+  // block for ~500ms when the event loop is otherwise idle (#5600 / #5606).
+  // A ref'd Immediate both keeps the pending request alive and makes poll
+  // return immediately — the hybrid those issues asked for.
+  socket[kIdleSocketValidationTimeout] = setImmediate(() => {
     socket[kIdleSocketValidationTimeout] = null
     socket[kIdleSocketValidation] = 2
 
     if (client[kSocket] === socket && !socket.destroyed) {
       client[kResume]()
     }
-  }, 0)
-  socket[kIdleSocketValidationTimeout].unref?.()
+  })
 }
 
 /**
@@ -6539,8 +6657,16 @@ function writeH1 (client, request) {
     }
     body = bodyStream.stream
     contentLength = bodyStream.length
-  } else if (util.isBlobLike(body) && request.contentType == null && body.type) {
-    headers.push('content-type', body.type)
+  } else if (util.isBlobLike(body) && request.contentType == null) {
+    const contentType = body.type
+    if (contentType) {
+      const contentTypeValue = `${contentType}`
+      if (!util.isValidHeaderValue(contentTypeValue)) {
+        util.errorRequest(client, request, new InvalidArgumentError('invalid content-type header'))
+        return false
+      }
+      headers.push('content-type', contentTypeValue)
+    }
   }
 
   if (body && typeof body.read === 'function') {
@@ -6579,12 +6705,22 @@ function writeH1 (client, request) {
   const socket = client[kSocket]
   clearIdleSocketValidation(socket)
 
-  const abort = (err) => {
-    if (request.aborted || request.completed) {
+  /**
+   * @param {Error} [error]
+   */
+  const abort = (error) => {
+    if (request.aborted) {
       return
     }
 
-    util.errorRequest(client, request, err || new RequestAbortedError())
+    if (request.completed) {
+      if (request.upgrade || request.method === 'CONNECT') {
+        util.destroy(socket, new InformationalError('aborted'))
+      }
+      return
+    }
+
+    util.errorRequest(client, request, error || new RequestAbortedError())
 
     util.destroy(body)
     util.destroy(socket, new InformationalError('aborted'))
@@ -7041,6 +7177,7 @@ module.exports = connectH1
 
 
 const assert = __nccwpck_require__(4589)
+const { errorMonitor } = __nccwpck_require__(8474)
 const { pipeline } = __nccwpck_require__(7075)
 const util = __nccwpck_require__(3440)
 const {
@@ -7117,6 +7254,15 @@ function parseH2Headers (headers) {
   return result
 }
 
+/**
+ * @param {import('node:http2').IncomingHttpHeaders} headers
+ * @returns {Buffer[]}
+ */
+function parseH2ResponseHeaders (headers) {
+  const { [HTTP2_HEADER_STATUS]: _statusCode, ...realHeaders } = headers
+  return parseH2Headers(realHeaders)
+}
+
 async function connectH2 (client, socket) {
   client[kSocket] = socket
 
@@ -7166,8 +7312,6 @@ async function connectH2 (client, socket) {
   socket[kHTTP2Session] = session
 
   util.addListener(socket, 'error', function (err) {
-    assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID')
-
     this[kError] = err
 
     this[kClient][kOnError](err)
@@ -7241,8 +7385,6 @@ function resumeH2 (client) {
 }
 
 function onHttp2SessionError (err) {
-  assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID')
-
   this[kSocket][kError] = err
   this[kClient][kOnError](err)
 }
@@ -7337,22 +7479,32 @@ function writeH2 (client, request) {
   headers[HTTP2_HEADER_AUTHORITY] = host || `${hostname}${port ? `:${port}` : ''}`
   headers[HTTP2_HEADER_METHOD] = method
 
-  const abort = (err) => {
-    if (request.aborted || request.completed) {
+  /**
+   * @param {Error} [error]
+   */
+  const abort = (error) => {
+    if (request.aborted) {
       return
     }
 
-    err = err || new RequestAbortedError()
+    if (request.completed) {
+      if (method === 'CONNECT' && stream != null) {
+        util.destroy(stream, error || new RequestAbortedError())
+      }
+      return
+    }
 
-    util.errorRequest(client, request, err)
+    error = error || new RequestAbortedError()
+
+    util.errorRequest(client, request, error)
 
     if (stream != null) {
-      util.destroy(stream, err)
+      util.destroy(stream, error)
     }
 
     // We do not destroy the socket as we can continue using the session
     // the stream get's destroyed and the session remains to create new streams
-    util.destroy(body, err)
+    util.destroy(body, error)
     client[kQueue][client[kRunningIdx]++] = null
     client[kResume]()
   }
@@ -7371,25 +7523,57 @@ function writeH2 (client, request) {
 
   if (method === 'CONNECT') {
     session.ref()
-    // We are already connected, streams are pending, first request
-    // will create a new stream. We trigger a request to create the stream and wait until
-    // `ready` event is triggered
     // We disabled endStream to allow the user to write to the stream
     stream = session.request(headers, { endStream: false, signal })
+    let upgradeResponseFinished = false
 
-    if (stream.id && !stream.pending) {
-      request.onUpgrade(null, null, stream)
-      ++session[kOpenStreams]
-      client[kQueue][client[kRunningIdx]++] = null
-    } else {
-      stream.once('ready', () => {
-        request.onUpgrade(null, null, stream)
-        ++session[kOpenStreams]
-        client[kQueue][client[kRunningIdx]++] = null
-      })
+    /**
+     * @param {import('node:http2').IncomingHttpHeaders} headers
+     */
+    const onResponse = (headers) => {
+      upgradeResponseFinished = true
+      stream.off(errorMonitor, onUpgradeError)
+      request.onUpgradeResponse(Number(headers[HTTP2_HEADER_STATUS]), headers, parseH2ResponseHeaders)
     }
 
+    /**
+     * @param {Error} error
+     */
+    const onUpgradeError = (error) => {
+      upgradeResponseFinished = true
+      stream.off('response', onResponse)
+      request.onUpgradeError(error)
+    }
+
+    const onReady = () => {
+      try {
+        request.onUpgrade(null, null, stream)
+      } catch (error) {
+        stream.off('response', onResponse)
+        abort(error)
+        return
+      }
+
+      if (request.aborted) {
+        return
+      }
+
+      stream.off('error', abort)
+      stream.once(errorMonitor, onUpgradeError)
+      client[kQueue][client[kRunningIdx]++] = null
+    }
+
+    stream.once('response', onResponse)
+    stream.once('error', abort)
+    ++session[kOpenStreams]
+    onReady()
+
     stream.once('close', () => {
+      if (!upgradeResponseFinished && request.completed) {
+        stream.off('response', onResponse)
+        stream.off(errorMonitor, onUpgradeError)
+        request.onUpgradeError(new InformationalError(`HTTP/2: "stream error" received - code ${stream.rstCode}`))
+      }
       session[kOpenStreams] -= 1
       if (session[kOpenStreams] === 0) session.unref()
     })
@@ -7898,9 +8082,10 @@ class Client extends DispatcherBase {
     // h2
     maxConcurrentStreams,
     allowH2,
-    webSocket
+    webSocket,
+    eventSource
   } = {}) {
-    super({ webSocket })
+    super({ webSocket, eventSource })
 
     if (keepAlive !== undefined) {
       throw new InvalidArgumentError('unsupported keepAlive, use pipelining=0 instead')
@@ -8421,6 +8606,7 @@ module.exports = Client
 
 
 
+const buffer = __nccwpck_require__(4573)
 const Dispatcher = __nccwpck_require__(883)
 const {
   ClientDestroyedError,
@@ -8433,6 +8619,7 @@ const kOnDestroyed = Symbol('onDestroyed')
 const kOnClosed = Symbol('onClosed')
 const kInterceptedDispatch = Symbol('Intercepted Dispatch')
 const kWebSocketOptions = Symbol('webSocketOptions')
+const kEventSourceOptions = Symbol('eventSourceOptions')
 
 class DispatcherBase extends Dispatcher {
   constructor (opts) {
@@ -8443,12 +8630,19 @@ class DispatcherBase extends Dispatcher {
     this[kClosed] = false
     this[kOnClosed] = []
     this[kWebSocketOptions] = opts?.webSocket ?? {}
+    this[kEventSourceOptions] = opts?.eventSource ?? {}
   }
 
   get webSocketOptions () {
     return {
       maxFragments: this[kWebSocketOptions].maxFragments ?? 131072,
       maxPayloadSize: this[kWebSocketOptions].maxPayloadSize ?? 128 * 1024 * 1024
+    }
+  }
+
+  get eventSourceOptions () {
+    return {
+      maxEventSize: this[kEventSourceOptions].maxEventSize ?? buffer.kStringMaxLength
     }
   }
 
@@ -8729,18 +8923,36 @@ class EnvHttpProxyAgent extends DispatcherBase {
 
     const { httpProxy, httpsProxy, noProxy, ...agentOpts } = opts
 
-    this[kNoProxyAgent] = new Agent(agentOpts)
+    // The environment picks the route (direct, NO_PROXY or proxied), so the
+    // TLS options for the target must apply on every route, merged the same
+    // way: field by field, `connect` over `requestTls` over `tls`. The direct
+    // Agent reads them from `connect` and `tls`, a ProxyAgent from
+    // `requestTls`. A `connect` function is a custom connector: it is used
+    // as-is on direct routes and cannot be applied to the target of a proxy.
+    const { connect, tls, requestTls } = agentOpts
+    const connectOpts = typeof connect === 'function' ? undefined : connect
+    const tlsOpts = typeof tls === 'object' ? tls : undefined
+
+    this[kNoProxyAgent] = new Agent(
+      requestTls && typeof connect !== 'function'
+        ? { ...agentOpts, connect: { ...requestTls, ...connect } }
+        : agentOpts
+    )
+
+    const proxyOpts = connectOpts || tlsOpts
+      ? { ...agentOpts, requestTls: { ...tlsOpts, ...requestTls, ...connectOpts } }
+      : agentOpts
 
     const HTTP_PROXY = httpProxy ?? process.env.http_proxy ?? process.env.HTTP_PROXY
     if (HTTP_PROXY) {
-      this[kHttpProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTP_PROXY })
+      this[kHttpProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTP_PROXY })
     } else {
       this[kHttpProxyAgent] = this[kNoProxyAgent]
     }
 
     const HTTPS_PROXY = httpsProxy ?? process.env.https_proxy ?? process.env.HTTPS_PROXY
     if (HTTPS_PROXY) {
-      this[kHttpsProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTPS_PROXY })
+      this[kHttpsProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTPS_PROXY })
     } else {
       this[kHttpsProxyAgent] = this[kHttpProxyAgent]
     }
@@ -9460,7 +9672,10 @@ class ProxyAgent extends DispatcherBase {
       : []
     this[kRequestTls] = opts.requestTls
     this[kProxyTls] = opts.proxyTls
-    this[kProxyHeaders] = opts.headers || {}
+    // Copy the caller's headers: proxy-authorization is added below, and it
+    // must not leak into an object the caller shares with other agents (such
+    // as the HTTP and HTTPS proxies of an EnvHttpProxyAgent) or requests.
+    this[kProxyHeaders] = { ...opts.headers }
     this[kTunnelProxy] = proxyTunnel
 
     if (opts.auth && opts.token) {
@@ -9675,6 +9890,9 @@ const globalDispatcher = Symbol.for('undici.globalDispatcher.1')
 const { InvalidArgumentError } = __nccwpck_require__(8707)
 const Agent = __nccwpck_require__(7405)
 
+// Fallback storage for when globalThis is not extensible (e.g. frozen)
+let fallbackDispatcher
+
 if (getGlobalDispatcher() === undefined) {
   setGlobalDispatcher(new Agent())
 }
@@ -9683,16 +9901,27 @@ function setGlobalDispatcher (agent) {
   if (!agent || typeof agent.dispatch !== 'function') {
     throw new InvalidArgumentError('Argument agent must implement Agent')
   }
-  Object.defineProperty(globalThis, globalDispatcher, {
-    value: agent,
-    writable: true,
-    enumerable: false,
-    configurable: false
-  })
+
+  try {
+    Object.defineProperty(globalThis, globalDispatcher, {
+      value: agent,
+      writable: true,
+      enumerable: false,
+      configurable: false
+    })
+  } catch (err) {
+    // globalThis is not extensible (e.g. Object.freeze(globalThis))
+    // Use fallback storage instead
+    if (err instanceof TypeError) {
+      fallbackDispatcher = agent
+      return
+    }
+    throw err
+  }
 }
 
 function getGlobalDispatcher () {
-  return globalThis[globalDispatcher]
+  return globalThis[globalDispatcher] ?? fallbackDispatcher
 }
 
 module.exports = {
@@ -9875,8 +10104,17 @@ class RedirectHandler {
     // Remove headers referring to the original URL.
     // By default it is Host only, unless it's a 303 (see below), which removes also all Content-* headers.
     // https://tools.ietf.org/html/rfc7231#section-6.4
-    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, this.opts.origin !== origin)
+    // this.opts.origin may be a URL object or a non-canonical string, while
+    // origin is always URL.origin, so compare normalized origins.
+    const crossOrigin = !this.opts.origin || new URL(this.opts.origin).origin !== origin
+    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, crossOrigin)
     this.opts.path = path
+    if (crossOrigin && this.opts.servername != null) {
+      // A TLS servername chosen for the original host must not be used to
+      // verify the certificate of another origin. Let the next request derive
+      // it from the new host instead.
+      this.opts.servername = null
+    }
     this.opts.origin = origin
     this.opts.maxRedirections = 0
     this.opts.query = null
@@ -10013,6 +10251,28 @@ function calculateRetryAfterHeader (retryAfter) {
   return new Date(retryAfter).getTime() - current
 }
 
+function validatePartialResponseContentLength (headers, range, statusCode, retryCount) {
+  const contentLength = headers['content-length']
+  if (contentLength == null) {
+    return null
+  }
+
+  if (!Number.isFinite(range.start) || !Number.isFinite(range.end)) {
+    return null
+  }
+
+  const length = Number(contentLength)
+  const expectedLength = range.end - range.start + 1
+  if (!Number.isFinite(length) || length !== expectedLength) {
+    return new RequestRetryError('Content-Length mismatch', statusCode, {
+      headers,
+      data: { count: retryCount }
+    })
+  }
+
+  return null
+}
+
 class RetryHandler {
   constructor (opts, handlers) {
     const { retryOptions, ...dispatchOpts } = opts
@@ -10066,6 +10326,7 @@ class RetryHandler {
     this.end = null
     this.etag = null
     this.resume = null
+    this.headersSent = false
 
     // Handle possible onConnect duplication
     this.handler.onConnect(reason => {
@@ -10076,6 +10337,20 @@ class RetryHandler {
         this.reason = reason
       }
     })
+  }
+
+  checkpointResponseEnd (headers, resume) {
+    if (this.end == null && this.opts.method !== 'HEAD') {
+      const contentLength = headers['content-length']
+      this.end = contentLength != null ? Number(contentLength) - 1 : null
+
+      assert(
+        this.end == null || Number.isFinite(this.end),
+        'invalid content-length'
+      )
+    }
+
+    this.resume = this.end != null ? resume : null
   }
 
   onRequestSent () {
@@ -10166,7 +10441,12 @@ class RetryHandler {
     this.retryCount += 1
 
     if (statusCode >= 300) {
-      if (this.retryOpts.statusCodes.includes(statusCode) === false) {
+      // Only expose a response if no earlier attempt has reached the caller.
+      // Otherwise abort this attempt so the error settles the existing body
+      // instead of replacing it with a new response.
+      if (!this.headersSent && this.retryOpts.statusCodes.includes(statusCode) === false) {
+        this.headersSent = true
+        this.checkpointResponseEnd(headers, resume)
         return this.handler.onHeaders(
           statusCode,
           rawHeaders,
@@ -10227,10 +10507,23 @@ class RetryHandler {
         return false
       }
 
+      const contentLengthError = validatePartialResponseContentLength(headers, contentRange, statusCode, this.retryCount)
+      if (contentLengthError != null) {
+        this.abort(contentLengthError)
+        return false
+      }
+
       const { start, size, end = size - 1 } = contentRange
 
-      assert(this.start === start, 'content-range mismatch')
-      assert(this.end == null || this.end === end, 'content-range mismatch')
+      if (this.start !== start || (this.end != null && this.end !== end)) {
+        this.abort(
+          new RequestRetryError('Content-Range mismatch', statusCode, {
+            headers,
+            data: { count: this.retryCount }
+          })
+        )
+        return false
+      }
 
       this.resume = resume
       return true
@@ -10242,12 +10535,19 @@ class RetryHandler {
         const range = parseRangeHeader(headers['content-range'])
 
         if (range == null) {
+          this.headersSent = true
           return this.handler.onHeaders(
             statusCode,
             rawHeaders,
             resume,
             statusMessage
           )
+        }
+
+        const contentLengthError = validatePartialResponseContentLength(headers, range, statusCode, this.retryCount)
+        if (contentLengthError != null) {
+          this.abort(contentLengthError)
+          return false
         }
 
         const { start, size, end = size - 1 } = range
@@ -10274,6 +10574,7 @@ class RetryHandler {
       )
 
       this.resume = resume
+      this.headersSent = true
       this.etag = headers.etag != null ? headers.etag : null
 
       // Weak etags are not useful for comparison nor cache
@@ -10313,7 +10614,7 @@ class RetryHandler {
   }
 
   onError (err) {
-    if (this.aborted || isDisturbed(this.opts.body)) {
+    if (this.aborted || isDisturbed(this.opts.body) || (this.headersSent && this.resume == null)) {
       return this.handler.onError(err)
     }
 
@@ -14494,7 +14795,7 @@ function validateCookiePath (path) {
 
     if (
       code < 0x20 || // exclude CTLs (0-31)
-      code === 0x7F || // DEL
+      code > 0x7E || // exclude DEL and non-ascii
       code === 0x3B // ;
     ) {
       throw new Error('Invalid cookie path')
@@ -14503,16 +14804,80 @@ function validateCookiePath (path) {
 }
 
 /**
- * I have no idea why these values aren't allowed to be honest,
- * but Deno tests these. - Khafra
+ * <let-dig> ::= <letter> | <digit>
+ *
+ * <letter> ::= any one of the 52 alphabetic characters A through Z in
+ * upper case and a through z in lower case
+ *
+ * <digit> ::= any one of the ten digits 0 through 9r
+ *
+ * @see https://www.rfc-editor.org/rfc/rfc1034#section-3.5
+ * @param {number} code
+ */
+function isLetterOrDigit (code) {
+  return (
+    (code >= 0x30 && code <= 0x39) || // 0-9
+    (code >= 0x41 && code <= 0x5A) || // A-Z
+    (code >= 0x61 && code <= 0x7A) // a-z
+  )
+}
+
+/**
+ * Validates a cookie domain against the "preferred name syntax".
+ *
+ * <domain>      ::= <subdomain> | " "
+ * <subdomain>   ::= <label> | <subdomain> "." <label>
+ * <label>       ::= <let-dig> [ [ <ldh-str> ] <let-dig> ]
+ * <ldh-str>     ::= <let-dig-hyp> | <let-dig-hyp> <ldh-str>
+ * <let-dig-hyp> ::= <let-dig> | "-"
+ *
+ * @see https://www.rfc-editor.org/rfc/rfc1034#section-3.5
+ * @see https://www.rfc-editor.org/rfc/rfc1123#section-2.1
+ * @see https://www.rfc-editor.org/rfc/rfc1035#section-2.3.4
  * @param {string} domain
  */
 function validateCookieDomain (domain) {
-  if (
-    domain.startsWith('-') ||
-    domain.endsWith('.') ||
-    domain.endsWith('-')
-  ) {
+  // <domain> ::= <subdomain> | " "
+  if (domain === ' ') {
+    return
+  }
+
+  if (domain.length > 255) {
+    throw new Error('Invalid cookie domain')
+  }
+
+  let labelLength = 0
+
+  for (let i = 0; i < domain.length; ++i) {
+    const code = domain.charCodeAt(i)
+
+    if (code === 0x2E) {
+      if (labelLength === 0) {
+        throw new Error('Invalid cookie domain')
+      }
+
+      if (domain.charCodeAt(i - 1) === 0x2D) { // "-"
+        throw new Error('Invalid cookie domain')
+      }
+
+      labelLength = 0
+      continue
+    }
+
+    if (labelLength === 0 && !isLetterOrDigit(code)) {
+      throw new Error('Invalid cookie domain')
+    }
+
+    if (!isLetterOrDigit(code) && code !== 0x2D) { // "-"
+      throw new Error('Invalid cookie domain')
+    }
+
+    if (++labelLength > 63) {
+      throw new Error('Invalid cookie domain')
+    }
+  }
+
+  if (labelLength === 0 || domain.charCodeAt(domain.length - 1) === 0x2D) { // "-"
     throw new Error('Invalid cookie domain')
   }
 }
@@ -14655,7 +15020,13 @@ function stringify (cookie) {
 
     const [key, ...value] = part.split('=')
 
-    out.push(`${key.trim()}=${value.join('=')}`)
+    const trimmedKey = key.trim()
+    const joinedValue = value.join('=')
+
+    validateCookieName(trimmedKey)
+    validateCookieValue(joinedValue)
+
+    out.push(`${trimmedKey}=${joinedValue}`)
   }
 
   return out.join('; ')
@@ -14677,6 +15048,7 @@ module.exports = {
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 
+const buffer = __nccwpck_require__(4573)
 const { Transform } = __nccwpck_require__(7075)
 const { isASCIINumber, isValidLastEventId } = __nccwpck_require__(4811)
 
@@ -14700,6 +15072,63 @@ const COLON = 0x3A
  * @type {32} SPACE
  */
 const SPACE = 0x20
+
+const defaultMaxEventSize = buffer.kStringMaxLength
+
+const DATA = Buffer.from('data')
+const EVENT = Buffer.from('event')
+const ID = Buffer.from('id')
+const RETRY = Buffer.from('retry')
+
+// Each data field creates a string node, and each unconsumed input chunk keeps
+// a Buffer wrapper. The absolute ceiling protects the large default byte limit.
+const minParserItems = 1024
+const maxParserItems = 131072
+const bytesPerParserItem = 128
+
+function isASCIINumberBytes (buffer, start) {
+  if (start >= buffer.length) {
+    return false
+  }
+
+  for (let i = start; i < buffer.length; i++) {
+    if (buffer[i] < 0x30 || buffer[i] > 0x39) {
+      return false
+    }
+  }
+
+  return true
+}
+
+function isValidLastEventIdBytes (buffer, start) {
+  for (let i = start; i < buffer.length; i++) {
+    if (buffer[i] === 0x00) {
+      return false
+    }
+  }
+
+  return true
+}
+
+function isFieldName (line, length, field) {
+  if (length !== field.length) {
+    return false
+  }
+
+  for (let i = 0; i < length; i++) {
+    if (line[i] !== field[i]) {
+      return false
+    }
+  }
+
+  return true
+}
+
+function createMaxEventSizeExceededError () {
+  const error = new Error('EventSource message size exceeded')
+  error.aborted = false
+  return error
+}
 
 /**
  * @typedef {object} EventSourceStreamEvent
@@ -14741,11 +15170,21 @@ class EventSourceStream extends Transform {
   eventEndCheck = false
 
   /**
-   * @type {Buffer}
+   * @type {Buffer[]}
    */
-  buffer = null
+  chunks = []
 
+  chunkIndex = 0
   pos = 0
+  lineChunkIndex = 0
+  linePos = 0
+  lineLength = 0
+  eventSize = 0
+  eventFieldSizes = { data: 0, event: 0, id: 0, retry: 0 }
+  dataLineCount = 0
+  maxEventSize
+  maxDataLines
+  maxBufferedChunks
 
   event = {
     data: undefined,
@@ -14756,6 +15195,7 @@ class EventSourceStream extends Transform {
 
   /**
    * @param {object} options
+   * @param {number} [options.maxEventSize]
    * @param {eventSourceSettings} options.eventSourceSettings
    * @param {Function} [options.push]
    */
@@ -14767,6 +15207,12 @@ class EventSourceStream extends Transform {
     super(options)
 
     this.state = options.eventSourceSettings || {}
+    this.maxEventSize = options.maxEventSize ?? defaultMaxEventSize
+    const parserItemLimit = this.maxEventSize > 0
+      ? Math.min(maxParserItems, Math.max(minParserItems, Math.floor(this.maxEventSize / bytesPerParserItem)))
+      : 0
+    this.maxDataLines = parserItemLimit
+    this.maxBufferedChunks = parserItemLimit
     if (options.push) {
       this.push = options.push
     }
@@ -14784,92 +15230,28 @@ class EventSourceStream extends Transform {
       return
     }
 
-    // Cache the chunk in the buffer, as the data might not be complete while
-    // processing it
-    // TODO: Investigate if there is a more performant way to handle
-    // incoming chunks
-    // see: https://github.com/nodejs/undici/issues/2630
-    if (this.buffer) {
-      this.buffer = Buffer.concat([this.buffer, chunk])
-    } else {
-      this.buffer = chunk
+    // A leading line ending can immediately release the currently buffered
+    // line, even when it uses the final allowed chunk slot.
+    if (this.maxEventSize > 0 &&
+        this.chunks.length >= this.maxBufferedChunks &&
+        chunk[0] !== LF && chunk[0] !== CR) {
+      callback(createMaxEventSizeExceededError())
+      return
     }
+    this.chunks.push(chunk)
 
     // Strip leading byte-order-mark if we opened the stream and started
     // the processing of the incoming data
     if (this.checkBOM) {
-      switch (this.buffer.length) {
-        case 1:
-          // Check if the first byte is the same as the first byte of the BOM
-          if (this.buffer[0] === BOM[0]) {
-            // If it is, we need to wait for more data
-            callback()
-            return
-          }
-          // Set the checkBOM flag to false as we don't need to check for the
-          // BOM anymore
-          this.checkBOM = false
-
-          // The buffer only contains one byte so we need to wait for more data
-          callback()
-          return
-        case 2:
-          // Check if the first two bytes are the same as the first two bytes
-          // of the BOM
-          if (
-            this.buffer[0] === BOM[0] &&
-            this.buffer[1] === BOM[1]
-          ) {
-            // If it is, we need to wait for more data, because the third byte
-            // is needed to determine if it is the BOM or not
-            callback()
-            return
-          }
-
-          // Set the checkBOM flag to false as we don't need to check for the
-          // BOM anymore
-          this.checkBOM = false
-          break
-        case 3:
-          // Check if the first three bytes are the same as the first three
-          // bytes of the BOM
-          if (
-            this.buffer[0] === BOM[0] &&
-            this.buffer[1] === BOM[1] &&
-            this.buffer[2] === BOM[2]
-          ) {
-            // If it is, we can drop the buffered data, as it is only the BOM
-            this.buffer = Buffer.alloc(0)
-            // Set the checkBOM flag to false as we don't need to check for the
-            // BOM anymore
-            this.checkBOM = false
-
-            // Await more data
-            callback()
-            return
-          }
-          // If it is not the BOM, we can start processing the data
-          this.checkBOM = false
-          break
-        default:
-          // The buffer is longer than 3 bytes, so we can drop the BOM if it is
-          // present
-          if (
-            this.buffer[0] === BOM[0] &&
-            this.buffer[1] === BOM[1] &&
-            this.buffer[2] === BOM[2]
-          ) {
-            // Remove the BOM from the buffer
-            this.buffer = this.buffer.subarray(3)
-          }
-
-          // Set the checkBOM flag to false as we don't need to check for the
-          this.checkBOM = false
-          break
+      if (this.handleBOM()) {
+        callback()
+        return
       }
     }
 
-    while (this.pos < this.buffer.length) {
+    while (this.hasCurrentByte()) {
+      const byte = this.currentByte()
+
       // If the previous line ended with an end-of-line, we need to check
       // if the next character is also an end-of-line.
       if (this.eventEndCheck) {
@@ -14882,10 +15264,9 @@ class EventSourceStream extends Transform {
         if (this.crlfCheck) {
           // If the current character is a line feed, we can remove it
           // from the buffer and reset the crlfCheck flag
-          if (this.buffer[this.pos] === LF) {
-            this.buffer = this.buffer.subarray(this.pos + 1)
-            this.pos = 0
+          if (byte === LF) {
             this.crlfCheck = false
+            this.consumeCurrentByte()
 
             // It is possible that the line feed is not the end of the
             // event. We need to check if the next character is an
@@ -14901,19 +15282,17 @@ class EventSourceStream extends Transform {
           this.crlfCheck = false
         }
 
-        if (this.buffer[this.pos] === LF || this.buffer[this.pos] === CR) {
+        if (byte === LF || byte === CR) {
           // If the current character is a carriage return, we need to
           // set the crlfCheck flag to true, as we need to check if the
           // next character is a line feed so we can remove it from the
           // buffer
-          if (this.buffer[this.pos] === CR) {
+          if (byte === CR) {
             this.crlfCheck = true
           }
 
-          this.buffer = this.buffer.subarray(this.pos + 1)
-          this.pos = 0
-          if (
-            this.event.data !== undefined || this.event.event || this.event.id || this.event.retry) {
+          this.consumeCurrentByte()
+          if (this.hasPendingEvent()) {
             this.processEvent(this.event)
           }
           this.clearEvent()
@@ -14927,22 +15306,23 @@ class EventSourceStream extends Transform {
 
       // If the current character is an end-of-line, we can process the
       // line
-      if (this.buffer[this.pos] === LF || this.buffer[this.pos] === CR) {
+      if (byte === LF || byte === CR) {
         // If the current character is a carriage return, we need to
         // set the crlfCheck flag to true, as we need to check if the
         // next character is a line feed
-        if (this.buffer[this.pos] === CR) {
+        if (byte === CR) {
           this.crlfCheck = true
         }
 
         // In any case, we can process the line as we reached an
         // end-of-line character
-        this.parseLine(this.buffer.subarray(0, this.pos), this.event)
-
-        // Remove the processed line from the buffer
-        this.buffer = this.buffer.subarray(this.pos + 1)
-        // Reset the position as we removed the processed line from the buffer
-        this.pos = 0
+        try {
+          this.parseLine(this.readLine(), this.event)
+        } catch (error) {
+          callback(error)
+          return
+        }
+        this.consumeCurrentByte()
         // A line was processed and this could be the end of the event. We need
         // to check if the next line is empty to determine if the event is
         // finished.
@@ -14950,15 +15330,28 @@ class EventSourceStream extends Transform {
         continue
       }
 
-      this.pos++
+      // readLine() is only called after CR or LF. Reject an unfinished line
+      // before it can retain an unbounded number of decoded chunks. The seven
+      // extra bytes allow the longest field prefix ("event: " or "retry: ").
+      if (this.maxEventSize > 0 && ++this.lineLength > this.maxEventSize + 7) {
+        callback(createMaxEventSizeExceededError())
+        return
+      }
+      this.advanceCursor()
     }
 
     callback()
   }
 
+  _destroy (error, callback) {
+    this.chunks.length = 0
+    this.clearEvent()
+    super._destroy(error, callback)
+  }
+
   /**
    * @param {Buffer} line
-   * @param {EventStreamEvent} event
+   * @param {EventSourceStreamEvent} event
    */
   parseLine (line, event) {
     // If the line is empty (a blank line)
@@ -14975,65 +15368,72 @@ class EventSourceStream extends Transform {
       return
     }
 
-    let field = ''
-    let value = ''
+    let fieldLength = line.length
+    let valueStart = line.length
 
     // If the line contains a U+003A COLON character (:)
     if (colonPosition !== -1) {
-      // Collect the characters on the line before the first U+003A COLON
-      // character (:), and let field be that string.
-      // TODO: Investigate if there is a more performant way to extract the
-      // field
-      // see: https://github.com/nodejs/undici/issues/2630
-      field = line.subarray(0, colonPosition).toString('utf8')
+      fieldLength = colonPosition
 
       // Collect the characters on the line after the first U+003A COLON
       // character (:), and let value be that string.
       // If value starts with a U+0020 SPACE character, remove it from value.
-      let valueStart = colonPosition + 1
+      valueStart = colonPosition + 1
       if (line[valueStart] === SPACE) {
         ++valueStart
       }
-      // TODO: Investigate if there is a more performant way to extract the
-      // value
-      // see: https://github.com/nodejs/undici/issues/2630
-      value = line.subarray(valueStart).toString('utf8')
-
-      // Otherwise, the string is not empty but does not contain a U+003A COLON
-      // character (:)
-    } else {
-      // Process the field using the steps described below, using the whole
-      // line as the field name, and the empty string as the field value.
-      field = line.toString('utf8')
-      value = ''
     }
 
-    // Modify the event with the field name and value. The value is also
-    // decoded as UTF-8
-    switch (field) {
-      case 'data':
-        if (event[field] === undefined) {
-          event[field] = value
-        } else {
-          event[field] += `\n${value}`
-        }
-        break
-      case 'retry':
-        if (isASCIINumber(value)) {
-          event[field] = value
-        }
-        break
-      case 'id':
-        if (isValidLastEventId(value)) {
-          event[field] = value
-        }
-        break
-      case 'event':
-        if (value.length > 0) {
-          event[field] = value
-        }
-        break
+    if (isFieldName(line, fieldLength, DATA)) {
+      if (this.maxEventSize > 0 && this.dataLineCount >= this.maxDataLines) {
+        throw createMaxEventSizeExceededError()
+      }
+      const valueBytes = line.length - valueStart
+      const dataSize = this.eventFieldSizes.data + (event.data === undefined ? 0 : 1) + valueBytes
+      this.setEventFieldSize('data', dataSize)
+
+      const value = line.toString('utf8', valueStart)
+
+      if (event.data === undefined) {
+        event.data = value
+      } else {
+        event.data += `\n${value}`
+      }
+      this.dataLineCount++
+      return
     }
+
+    if (isFieldName(line, fieldLength, RETRY)) {
+      if (isASCIINumberBytes(line, valueStart)) {
+        this.setEventFieldSize('retry', line.length - valueStart)
+        event.retry = line.toString('utf8', valueStart)
+      }
+      return
+    }
+
+    if (isFieldName(line, fieldLength, ID)) {
+      if (isValidLastEventIdBytes(line, valueStart)) {
+        this.setEventFieldSize('id', line.length - valueStart)
+        event.id = line.toString('utf8', valueStart)
+      }
+      return
+    }
+
+    if (isFieldName(line, fieldLength, EVENT)) {
+      if (valueStart < line.length) {
+        this.setEventFieldSize('event', line.length - valueStart)
+        event.event = line.toString('utf8', valueStart)
+      }
+    }
+  }
+
+  setEventFieldSize (field, size) {
+    const eventSize = this.eventSize - this.eventFieldSizes[field] + size
+    if (this.maxEventSize > 0 && eventSize > this.maxEventSize) {
+      throw createMaxEventSizeExceededError()
+    }
+    this.eventSize = eventSize
+    this.eventFieldSizes[field] = size
   }
 
   /**
@@ -15062,12 +15462,159 @@ class EventSourceStream extends Transform {
   }
 
   clearEvent () {
-    this.event = {
-      data: undefined,
-      event: undefined,
-      id: undefined,
-      retry: undefined
+    this.event.data = undefined
+    this.event.event = undefined
+    this.event.id = undefined
+    this.event.retry = undefined
+    this.eventSize = 0
+    this.dataLineCount = 0
+    this.eventFieldSizes.data = 0
+    this.eventFieldSizes.event = 0
+    this.eventFieldSizes.id = 0
+    this.eventFieldSizes.retry = 0
+  }
+
+  hasPendingEvent () {
+    return this.event.data !== undefined ||
+      this.event.event !== undefined ||
+      this.event.id !== undefined ||
+      this.event.retry !== undefined
+  }
+
+  hasCurrentByte () {
+    return this.chunkIndex < this.chunks.length &&
+      this.pos < this.chunks[this.chunkIndex].length
+  }
+
+  currentByte () {
+    return this.chunks[this.chunkIndex][this.pos]
+  }
+
+  consumeCurrentByte () {
+    this.advanceCursor()
+    this.syncLineStartToCursor()
+  }
+
+  advanceCursor () {
+    this.pos++
+
+    while (this.chunkIndex < this.chunks.length && this.pos >= this.chunks[this.chunkIndex].length) {
+      this.chunkIndex++
+      this.pos = 0
     }
+  }
+
+  syncLineStartToCursor () {
+    this.lineChunkIndex = this.chunkIndex
+    this.linePos = this.pos
+    this.lineLength = 0
+    this.dropConsumedChunks()
+  }
+
+  dropConsumedChunks () {
+    if (this.lineChunkIndex > 0) {
+      const consumed = this.lineChunkIndex
+      this.chunks.splice(0, consumed)
+      this.lineChunkIndex = 0
+      this.chunkIndex -= consumed
+    }
+
+    if (this.chunkIndex === this.chunks.length) {
+      this.chunks.length = 0
+      this.chunkIndex = 0
+      this.pos = 0
+      this.lineChunkIndex = 0
+      this.linePos = 0
+    }
+  }
+
+  readLine () {
+    if (this.lineChunkIndex === this.chunkIndex) {
+      return this.chunks[this.chunkIndex].subarray(this.linePos, this.pos)
+    }
+
+    const chunks = []
+    let length = 0
+
+    for (let i = this.lineChunkIndex; i <= this.chunkIndex; i++) {
+      const chunk = this.chunks[i]
+      const start = i === this.lineChunkIndex ? this.linePos : 0
+      const end = i === this.chunkIndex ? this.pos : chunk.length
+      const slice = chunk.subarray(start, end)
+      length += slice.length
+      chunks.push(slice)
+    }
+
+    return Buffer.concat(chunks, length)
+  }
+
+  peekBufferedByte (offset) {
+    let chunkIndex = this.lineChunkIndex
+    let pos = this.linePos
+
+    while (chunkIndex < this.chunks.length) {
+      const chunk = this.chunks[chunkIndex]
+      const remaining = chunk.length - pos
+
+      if (offset < remaining) {
+        return chunk[pos + offset]
+      }
+
+      offset -= remaining
+      chunkIndex++
+      pos = 0
+    }
+  }
+
+  discardLeadingBytes (count) {
+    while (count > 0 && this.lineChunkIndex < this.chunks.length) {
+      const chunk = this.chunks[this.lineChunkIndex]
+      const remaining = chunk.length - this.linePos
+
+      if (count < remaining) {
+        this.linePos += count
+        count = 0
+      } else {
+        count -= remaining
+        this.lineChunkIndex++
+        this.linePos = 0
+      }
+    }
+
+    this.chunkIndex = this.lineChunkIndex
+    this.pos = this.linePos
+    this.dropConsumedChunks()
+  }
+
+  handleBOM () {
+    const first = this.peekBufferedByte(0)
+    const second = this.peekBufferedByte(1)
+    const third = this.peekBufferedByte(2)
+
+    if (second === undefined) {
+      if (first === BOM[0]) {
+        return true
+      }
+
+      this.checkBOM = false
+      return true
+    }
+
+    if (third === undefined) {
+      if (first === BOM[0] && second === BOM[1]) {
+        return true
+      }
+
+      this.checkBOM = false
+      return false
+    }
+
+    if (first === BOM[0] && second === BOM[1] && third === BOM[2]) {
+      this.discardLeadingBytes(3)
+    }
+
+    this.checkBOM = false
+    return !this.hasCurrentByte()
   }
 }
 
@@ -15094,6 +15641,7 @@ const { isNetworkError } = __nccwpck_require__(9051)
 const { delay } = __nccwpck_require__(4811)
 const { kEnumerableProperty } = __nccwpck_require__(3440)
 const { environmentSettingsObject } = __nccwpck_require__(3168)
+const { getGlobalDispatcher } = __nccwpck_require__(2581)
 
 let experimentalWarned = false
 
@@ -15375,6 +15923,7 @@ class EventSource extends EventTarget {
 
       const eventSourceStream = new EventSourceStream({
         eventSourceSettings: this.#state,
+        maxEventSize: this.#dispatcher.eventSourceOptions?.maxEventSize,
         push: (event) => {
           this.dispatchEvent(createFastMessageEvent(
             event.type,
@@ -15553,7 +16102,8 @@ webidl.converters.EventSourceInitDict = webidl.dictionaryConverter([
   },
   {
     key: 'dispatcher', // undici only
-    converter: webidl.converters.any
+    converter: webidl.converters.any,
+    defaultValue: () => getGlobalDispatcher()
   }
 ])
 
@@ -20649,8 +21199,10 @@ async function httpNetworkFetch (
   // 19. Run these steps in parallel:
 
   //    1. Run these steps, but abort when fetchParams is canceled:
-  fetchParams.controller.onAborted = onAborted
-  fetchParams.controller.on('terminated', onAborted)
+  if (!fetchParams.controller.resume) {
+    fetchParams.controller.on('terminated', onAborted)
+  }
+
   fetchParams.controller.resume = async () => {
     // 1. While true
     while (true) {
@@ -20819,8 +21371,6 @@ async function httpNetworkFetch (
           }
           location = headersList.get('location', true)
 
-          this.body = new Readable({ read: resume })
-
           const decoders = []
 
           const willFollow = location && request.redirect === 'follow' &&
@@ -20838,7 +21388,7 @@ async function httpNetworkFetch (
             // CVE fix similar to urllib3 (GHSA-gm62-xv2j-4w53) and curl (CVE-2022-32206).
             const maxContentEncodings = 5
             if (codings.length > maxContentEncodings) {
-              reject(new Error(`too many content-encodings in response: ${codings.length}, maximum allowed is ${maxContentEncodings}`))
+              this.abort(new Error(`too many content-encodings in response: ${codings.length}, maximum allowed is ${maxContentEncodings}`))
               return true
             }
 
@@ -20870,6 +21420,8 @@ async function httpNetworkFetch (
               }
             }
           }
+
+          this.body = new Readable({ read: resume })
 
           const onError = this.onError.bind(this)
 
@@ -20915,10 +21467,6 @@ async function httpNetworkFetch (
         onComplete () {
           if (this.abort) {
             fetchParams.controller.off('terminated', this.abort)
-          }
-
-          if (fetchParams.controller.onAborted) {
-            fetchParams.controller.off('terminated', fetchParams.controller.onAborted)
           }
 
           fetchParams.controller.ended = true
@@ -26152,7 +26700,7 @@ const {
   kReceivedClose,
   kResponse
 } = __nccwpck_require__(1216)
-const { fireEvent, failWebsocketConnection, isClosing, isClosed, isEstablished, parseExtensions } = __nccwpck_require__(8625)
+const { fireEvent, failWebsocketConnection, isConnecting, isClosing, isClosed, isEstablished, parseExtensions } = __nccwpck_require__(8625)
 const { channels } = __nccwpck_require__(2414)
 const { CloseEvent } = __nccwpck_require__(5188)
 const { makeRequest } = __nccwpck_require__(9967)
@@ -26251,7 +26799,10 @@ function establishWebSocketConnection (url, protocols, client, ws, onEstablish, 
       // 1. If response is a network error or its status is not 101,
       //    fail the WebSocket connection.
       if (response.type === 'error' || response.status !== 101) {
-        failWebsocketConnection(ws, 'Received network error or non-101 status code.')
+        // close() aborts the fetch after it has already failed the connection.
+        if (isConnecting(ws)) {
+          failWebsocketConnection(ws, 'Received network error or non-101 status code.')
+        }
         return
       }
 
@@ -26336,7 +26887,7 @@ function establishWebSocketConnection (url, protocols, client, ws, onEstablish, 
         // is specified, the server needs to include the same field and one of
         // the selected subprotocol values in its response for the connection to
         // be established.
-        if (!requestProtocols.includes(secProtocol)) {
+        if (requestProtocols === null || !requestProtocols.includes(secProtocol)) {
           failWebsocketConnection(ws, 'Protocol was not set in the opening handshake.')
           return
         }
@@ -27097,7 +27648,12 @@ class PerMessageDeflate {
 
         if (this.#maxPayloadSize > 0 && this.#inflate[kLength] > this.#maxPayloadSize) {
           callback(new MessageSizeExceededError())
+          // The inflater may still hold buffered input that can emit a late
+          // zlib error. Remove the data listener, then deterministically stop
+          // the stream so a subsequent 'error' cannot fire without a listener
+          // (which would terminate the process as an unhandled error event).
           this.#inflate.removeAllListeners()
+          this.#inflate.destroy()
           this.#inflate = null
           return
         }
@@ -27390,6 +27946,20 @@ class ByteParser extends Writable {
         if (isControlFrame(this.#info.opcode)) {
           this.#loop = this.parseControlFrame(body)
           this.#state = parserStates.INFO
+
+          // If the automatic PONG/CLOSE reply filled the socket's write buffer,
+          // stop parsing and resume on drain so a PING flood cannot grow the
+          // outbound queue without bound.
+          const socket = this.ws[kResponse].socket
+          if (this.#loop && socket.writableNeedDrain) {
+            this.#loop = false
+            socket.once('drain', () => {
+              if (this.destroyed) return
+              this.#loop = true
+              this.run(callback)
+            })
+            return
+          }
         } else {
           if (!this.#info.compressed) {
             if (!this.writeFragments(body)) {
@@ -27793,7 +28363,7 @@ module.exports = {
 
 const { kReadyState, kController, kResponse, kBinaryType, kWebSocketURL } = __nccwpck_require__(1216)
 const { states, opcodes } = __nccwpck_require__(736)
-const { ErrorEvent, createFastMessageEvent } = __nccwpck_require__(5188)
+const { ErrorEvent, CloseEvent, createFastMessageEvent } = __nccwpck_require__(5188)
 const { isUtf8 } = __nccwpck_require__(4573)
 const { collectASequenceOfCodePointsFast, removeHTTPWhitespace } = __nccwpck_require__(1900)
 
@@ -27993,11 +28563,26 @@ function failWebsocketConnection (ws, reason) {
     response.socket.destroy()
   }
 
+  // A connection that was never established has no socket close listener,
+  // so the connection is closed here instead of in onSocketClose.
+  const wasConnecting = isConnecting(ws)
+
+  if (wasConnecting) {
+    ws[kReadyState] = states.CLOSED
+  }
+
   if (reason) {
     // TODO: process.nextTick
     fireEvent('error', ws, (type, init) => new ErrorEvent(type, init), {
       error: new Error(reason),
       message: reason
+    })
+  }
+
+  if (wasConnecting) {
+    fireEvent('close', ws, (type, init) => new CloseEvent(type, init), {
+      wasClean: false,
+      code: 1006
     })
   }
 }
@@ -28717,6 +29302,371 @@ module.exports = {
 
 /***/ }),
 
+/***/ 7042:
+/***/ ((__unused_webpack_module, exports) => {
+
+
+/**
+ * Audit engine version utilities (BASE-01, BASE-03).
+ *
+ * The engine version is persisted on every Audit row so that later deltas
+ * can refuse (or explicitly allow) cross-major comparisons where rule
+ * behaviour may have changed in incompatible ways.
+ */
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.RULESET_VERSION = exports.CURRENT_ENGINE_VERSION = void 0;
+exports.parseEngineVersion = parseEngineVersion;
+exports.isCrossMajor = isCrossMajor;
+exports.CURRENT_ENGINE_VERSION = "4.0.0";
+exports.RULESET_VERSION = "1.0.0";
+const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/;
+function parseEngineVersion(v) {
+    const match = SEMVER_RE.exec(v);
+    if (!match) {
+        throw new Error(`invalid engine version: ${v}`);
+    }
+    return {
+        major: Number(match[1]),
+        minor: Number(match[2]),
+        patch: Number(match[3]),
+    };
+}
+function isCrossMajor(a, b) {
+    return parseEngineVersion(a).major !== parseEngineVersion(b).major;
+}
+
+
+/***/ }),
+
+/***/ 1532:
+/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
+
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.CORE_CATEGORIES = exports.SCAN_CONTRACT_VERSION = void 0;
+exports.scanProfile = scanProfile;
+exports.scanManifest = scanManifest;
+exports.matchesProfile = matchesProfile;
+const engine_version_1 = __nccwpck_require__(7042);
+exports.SCAN_CONTRACT_VERSION = 1;
+exports.CORE_CATEGORIES = [
+    "accessibility",
+    "keyboard",
+    "usability",
+    "clarity",
+    "ia",
+    "conversion",
+    "semantic",
+];
+function scanProfile(options) {
+    const selected = options?.categories;
+    const requested = exports.CORE_CATEGORIES.filter((key) => !selected?.length || selected.includes(key));
+    // The public category filter controls the seven core checks only.
+    const advanced = ["cognitive", "friction", "cta", "visual-hierarchy"];
+    if (process.env.AUDIT_ENABLE_CSS_MODERNIZATION_ANALYZER === "true") {
+        advanced.push("css-modernization");
+    }
+    return {
+        version: exports.SCAN_CONTRACT_VERSION,
+        engineVersion: engine_version_1.CURRENT_ENGINE_VERSION,
+        rulesetVersion: engine_version_1.RULESET_VERSION,
+        mode: options?.mode ?? "standard",
+        requested,
+        advanced,
+    };
+}
+function scanManifest(profile, observedAt, skipped, advancedCompleted, fresh = false) {
+    const missing = profile.requested.filter((key) => skipped.includes(key));
+    return {
+        ...profile,
+        completed: profile.requested.filter((key) => !skipped.includes(key)),
+        skipped: missing,
+        advancedCompleted,
+        advancedSkipped: profile.advanced.filter((key) => !advancedCompleted.includes(key)),
+        partial: missing.length > 0,
+        freshness: fresh ? "required" : "allow-cache",
+        cache: "fresh",
+        observedAt,
+    };
+}
+/** A cache key alone is insufficient proof that the stored run is comparable. */
+function matchesProfile(manifest, profile) {
+    return (manifest.version === profile.version &&
+        manifest.engineVersion === profile.engineVersion &&
+        manifest.rulesetVersion === profile.rulesetVersion &&
+        manifest.mode === profile.mode &&
+        manifest.requested?.join(",") === profile.requested.join(",") &&
+        manifest.completed?.join(",") === profile.requested.join(",") &&
+        manifest.advanced?.join(",") === profile.advanced.join(",") &&
+        manifest.advancedCompleted?.join(",") === profile.advanced.join(","));
+}
+
+
+/***/ }),
+
+/***/ 93:
+/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
+
+var __webpack_unused_export__;
+
+__webpack_unused_export__ = ({ value: true });
+exports.Pz = validJobId;
+exports.KV = hasCompleteIssueCount;
+exports.M2 = hasIncompleteScan;
+exports.P9 = snapshot;
+exports.hU = compareCiSnapshots;
+exports.K5 = calculateOverallScore;
+const node_crypto_1 = __nccwpck_require__(7598);
+const finding_occurrences_1 = __nccwpck_require__(7146);
+const scan_manifest_1 = __nccwpck_require__(1532);
+function validJobId(id) {
+    return typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id);
+}
+/** Older CLI results omit pagination fields. A declared total must match
+ * the complete list, including when a newer client has joined all pages. */
+function hasCompleteIssueCount(result, count) {
+    if (result.total_issues !== undefined)
+        return result.total_issues === count;
+    return result.total_pages === undefined || result.total_pages === 1 ||
+        (result.total_pages === 0 && count === 0);
+}
+function hasIncompleteScan(result) {
+    const meta = result.metadata;
+    const manifest = meta?.scanManifest;
+    if (meta?.partial || meta?.blocked || meta?.retryable || meta?.failure_reason ||
+        meta?.skipped_checks?.length)
+        return true;
+    if (!manifest)
+        return false;
+    return manifest.partial !== false ||
+        !Array.isArray(manifest.skipped) || manifest.skipped.length > 0 ||
+        !Array.isArray(manifest.advancedSkipped) || manifest.advancedSkipped.length > 0 ||
+        !Array.isArray(manifest.requested) || !manifest.requested.length ||
+        !Array.isArray(manifest.completed) || !Array.isArray(manifest.advanced) ||
+        !Array.isArray(manifest.advancedCompleted) || !(0, scan_manifest_1.matchesProfile)(manifest, manifest);
+}
+function snapshot(result, target, mode) {
+    const manifest = result.metadata?.scanManifest;
+    if (manifest && (manifest.cache !== "fresh" || manifest.mode !== mode)) {
+        throw new Error("Incomplete or cached scan manifest. Cannot compare findings.");
+    }
+    if (result.mode !== mode ||
+        !result.url ||
+        new URL(result.url).href !== new URL(target).href ||
+        hasIncompleteScan(result)) {
+        throw new Error("Incomplete or incompatible audit. Cannot compare findings.");
+    }
+    const findings = Array.isArray(result.issues)
+        ? result.issues
+        : Object.entries(result.issues ?? {}).flatMap(([category, items]) => items.map((item) => ({ ...item, category: item.category ?? category })));
+    if (!hasCompleteIssueCount(result, findings.length)) {
+        throw new Error("Incomplete audit pagination. Cannot compare findings.");
+    }
+    const issues = findings.map((issue) => {
+        const message = issue.title ?? issue.description;
+        if (!message?.trim() || !issue.severity?.trim())
+            throw new Error("Incomplete finding identity");
+        const id = issue.ruleId ?? issue.rule_id;
+        // The pinned CLI synthesizes IDs ending in the array index when no rule is supplied.
+        const rule = id && !id.startsWith("synthetic/") ? id : (issue.type ?? message);
+        const selector = issue.selector ?? issue.element;
+        return {
+            ruleId: `${issue.category ?? "general"}/${rule}`,
+            message,
+            severity: issue.severity.trim().toLowerCase(),
+            selector: selector
+                ? (0, node_crypto_1.createHash)("sha256").update(selector).digest("hex")
+                : undefined,
+        };
+    });
+    const profile = JSON.stringify([
+        new URL(target).href,
+        mode,
+        result.engine_version,
+        result.ruleset_version,
+        manifest?.version,
+        manifest?.engineVersion,
+        manifest?.rulesetVersion,
+        manifest?.requested,
+        manifest?.advanced,
+    ]);
+    return {
+        profile,
+        issues,
+        ...(validJobId(result.job_id) ? { jobId: result.job_id } : {}),
+    };
+}
+function compareCiSnapshots(before, after) {
+    if (!before ||
+        before.profile !== after.profile ||
+        !Array.isArray(before.issues) ||
+        !before.issues.every((item) => item &&
+            typeof item.message === "string" &&
+            typeof item.ruleId === "string" &&
+            typeof item.severity === "string" &&
+            item.severity.trim().length > 0)) {
+        throw new Error("A matching finding baseline is required. Update the baseline on the base branch.");
+    }
+    // Older saved baselines lowercased severities but kept surrounding spaces.
+    const baseline = before.issues.map((issue) => ({
+        ...issue,
+        severity: issue.severity.trim().toLowerCase(),
+    }));
+    const delta = (0, finding_occurrences_1.compareFindingOccurrences)({ issues: baseline }, after);
+    const added = delta.new_findings;
+    const resolved = delta.fixed_findings;
+    const worse = delta.regressed_findings;
+    const better = delta.improved_findings;
+    const unchanged = after.issues.length - added.length - worse.length - better.length;
+    const newCritical = added.filter((item) => item.severity === "critical").length +
+        worse.filter((item) => item.to === "critical").length;
+    const counts = {
+        added: added.length,
+        resolved: resolved.length,
+        unchanged,
+        regressed: worse.length,
+        improved: better.length,
+        newCritical,
+    };
+    return { added, resolved, worse, better, counts };
+}
+/**
+ * Calculate overall score from individual scores
+ */
+function calculateOverallScore(scores) {
+    if (!scores || Object.keys(scores).length === 0) {
+        return null;
+    }
+    // If there's an explicit overall score, use it
+    if (typeof scores.overall === "number") {
+        return scores.overall;
+    }
+    if (typeof scores.ux === "number") {
+        return scores.ux;
+    }
+    // Calculate average of all numeric scores
+    const numericScores = Object.values(scores).filter((v) => typeof v === "number" && Number.isFinite(v));
+    if (numericScores.length === 0) {
+        return null;
+    }
+    return Math.round(numericScores.reduce((sum, v) => sum + v, 0) / numericScores.length);
+}
+
+
+/***/ }),
+
+/***/ 7146:
+/***/ ((__unused_webpack_module, exports) => {
+
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.compareFindingOccurrences = compareFindingOccurrences;
+// Lower rank = worse. Keep this table in sync with the standalone MCP mirror.
+const SEVERITY_RANK = new Map([
+    ["critical", 0],
+    ["high", 1],
+    ["serious", 1],
+    ["error", 1],
+    ["medium", 2],
+    ["moderate", 2],
+    ["warning", 2],
+    ["low", 3],
+    ["minor", 3],
+    ["info", 4],
+]);
+function severityRank(severity) {
+    return SEVERITY_RANK.get(severity) ?? 4;
+}
+function normalizeText(text) {
+    return text
+        .toLowerCase()
+        .replace(/\s+/g, " ")
+        .replace(/[.,;:!?]+$/g, "")
+        .trim();
+}
+function stableFingerprint(issue) {
+    return `${issue.ruleId}::${normalizeText(issue.message)}`;
+}
+function positionalFingerprint(issue) {
+    return `${issue.ruleId}::${issue.selector ?? ""}::${normalizeText(issue.message)}`;
+}
+/** The Action and the web app validate scan compatibility before matching. */
+function compareFindingOccurrences(baseline, current) {
+    // Keep every occurrence. A Map<string, DeltaIssue> collapses two elements
+    // that fail the same rule with the same message.
+    const matchedBaselineIndexes = new Set();
+    const matchedCurrentIndexes = new Map();
+    // If neither location nor equal rank settles a pair, match the most
+    // severe remaining copies first. Keep original indexes for output order.
+    const ranked = (issues) => [...issues.entries()].sort(([, a], [, b]) => severityRank(a.severity) - severityRank(b.severity));
+    const beforeByRank = ranked(baseline.issues);
+    const afterByRank = ranked(current.issues);
+    // Location takes precedence over severity. Within a group of indistinguishable
+    // occurrences, reserve equal ranks before inferring any change in severity.
+    for (const fingerprint of [positionalFingerprint, stableFingerprint]) {
+        for (const sameRank of [true, false]) {
+            const key = (issue) => sameRank ? `${severityRank(issue.severity)}:${fingerprint(issue)}` : fingerprint(issue);
+            const available = new Map();
+            for (const [index, issue] of beforeByRank) {
+                if (matchedBaselineIndexes.has(index))
+                    continue;
+                const id = key(issue);
+                const bucket = available.get(id);
+                if (bucket)
+                    bucket.push(index);
+                else
+                    available.set(id, [index]);
+            }
+            // Preserve input order for ties without repeatedly scanning used indexes.
+            for (const bucket of available.values())
+                bucket.reverse();
+            for (const [index, issue] of afterByRank) {
+                if (matchedCurrentIndexes.has(index))
+                    continue;
+                const before = available.get(key(issue))?.pop();
+                if (before === undefined)
+                    continue;
+                matchedBaselineIndexes.add(before);
+                matchedCurrentIndexes.set(index, before);
+            }
+        }
+    }
+    const newFindings = [];
+    const regressed = [];
+    const improved = [];
+    for (const [currentIndex, curIssue] of current.issues.entries()) {
+        const matchedIndex = matchedCurrentIndexes.get(currentIndex);
+        if (matchedIndex === undefined) {
+            newFindings.push(curIssue);
+            continue;
+        }
+        const matched = baseline.issues.at(matchedIndex);
+        if (!matched)
+            continue;
+        const shift = severityRank(curIssue.severity) - severityRank(matched.severity);
+        if (shift !== 0) {
+            const bucket = shift < 0 ? regressed : improved;
+            bucket.push({
+                issue: curIssue,
+                from: matched.severity,
+                to: curIssue.severity,
+            });
+        }
+    }
+    const fixedFindings = baseline.isComplete === false || current.isComplete === false
+        ? []
+        : baseline.issues.filter((_issue, index) => !matchedBaselineIndexes.has(index));
+    return {
+        new_findings: newFindings,
+        fixed_findings: fixedFindings,
+        regressed_findings: regressed,
+        improved_findings: improved,
+    };
+}
+
+
+/***/ }),
+
 /***/ 2613:
 /***/ ((module) => {
 
@@ -28924,183 +29874,6 @@ module.exports = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("tls");
 /***/ ((module) => {
 
 module.exports = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("util");
-
-/***/ }),
-
-/***/ 4649:
-/***/ ((__unused_webpack_module, exports) => {
-
-var __webpack_unused_export__;
-
-/*!
- * content-type
- * Copyright(c) 2015 Douglas Christopher Wilson
- * MIT Licensed
- */
-__webpack_unused_export__ = ({ value: true });
-__webpack_unused_export__ = format;
-exports.qg = parse;
-const TEXT_REGEXP = /^[\u0009\u0020-\u007e\u0080-\u00ff]*$/;
-const TOKEN_REGEXP = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
-/**
- * RegExp to match chars that must be quoted-pair in RFC 9110 sec 5.6.4
- */
-const QUOTE_REGEXP = /[\\"]/g;
-/**
- * RegExp to match type in RFC 9110 sec 8.3.1
- *
- * media-type = type "/" subtype
- * type       = token
- * subtype    = token
- */
-const TYPE_REGEXP = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+\/[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
-/**
- * Null object perf optimization. Faster than `Object.create(null)` and `{ __proto__: null }`.
- */
-const NullObject = /* @__PURE__ */ (() => {
-    const C = function () { };
-    C.prototype = Object.create(null);
-    return C;
-})();
-/**
- * Format an object into a `Content-Type` header.
- */
-function format(obj) {
-    const { type, parameters } = obj;
-    if (!type || !TYPE_REGEXP.test(type)) {
-        throw new TypeError(`Invalid type: ${type}`);
-    }
-    let result = type;
-    if (parameters) {
-        for (const param of Object.keys(parameters)) {
-            if (!TOKEN_REGEXP.test(param)) {
-                throw new TypeError(`Invalid parameter name: ${param}`);
-            }
-            result += `; ${param}=${qstring(parameters[param])}`;
-        }
-    }
-    return result;
-}
-/**
- * Parse a `Content-Type` header.
- */
-function parse(header, options) {
-    const len = header.length;
-    let index = skipOWS(header, 0, len);
-    const valueStart = index;
-    index = skipValue(header, index, len);
-    const valueEnd = trailingOWS(header, valueStart, index);
-    const type = header.slice(valueStart, valueEnd).toLowerCase();
-    const parameters = options?.parameters === false
-        ? new NullObject()
-        : parseParameters(header, index, len);
-    return { type, parameters };
-}
-const SP = 32; // " "
-const HTAB = 9; // "\t"
-const SEMI = 59; // ";"
-const EQ = 61; // "="
-const DQUOTE = 34; // '"'
-const BSLASH = 92; // "\\"
-/**
- * Parses the parameters of a `Content-Type` header starting at the given index.
- */
-function parseParameters(header, index, len) {
-    const parameters = new NullObject();
-    parameter: while (index < len) {
-        index = skipOWS(header, index + 1 /* Skip over ; */, len);
-        const keyStart = index;
-        while (index < len) {
-            const code = header.charCodeAt(index);
-            if (code === SEMI)
-                continue parameter;
-            if (code === EQ) {
-                const keyEnd = trailingOWS(header, keyStart, index);
-                const key = header.slice(keyStart, keyEnd).toLowerCase();
-                index = skipOWS(header, index + 1, len);
-                if (index < len && header.charCodeAt(index) === DQUOTE) {
-                    index++;
-                    let value = "";
-                    while (index < len) {
-                        const code = header.charCodeAt(index++);
-                        if (code === DQUOTE) {
-                            index = skipValue(header, index, len);
-                            if (parameters[key] === undefined)
-                                parameters[key] = value;
-                            break;
-                        }
-                        if (code === BSLASH && index < len) {
-                            value += header[index++];
-                            continue;
-                        }
-                        value += String.fromCharCode(code);
-                    }
-                    continue parameter;
-                }
-                const valueStart = index;
-                index = skipValue(header, index, len);
-                if (parameters[key] === undefined) {
-                    const valueEnd = trailingOWS(header, valueStart, index);
-                    parameters[key] = header.slice(valueStart, valueEnd);
-                }
-                continue parameter;
-            }
-            index++;
-        }
-    }
-    return parameters;
-}
-/**
- * Skip over characters until a semicolon.
- */
-function skipValue(str, index, len) {
-    while (index < len) {
-        const char = str.charCodeAt(index);
-        if (char === SEMI)
-            break;
-        index++;
-    }
-    return index;
-}
-/**
- * Skip optional whitespace (OWS) in an HTTP header value.
- *
- * OWS is defined in RFC 9110 sec 5.6.3 as SP (" ") or HTAB ("\t").
- */
-function skipOWS(header, index, len) {
-    while (index < len) {
-        const char = header.charCodeAt(index);
-        if (char !== SP && char !== HTAB)
-            break;
-        index++;
-    }
-    return index;
-}
-/**
- * Trim optional whitespace (OWS) from the end of a substring.
- *
- * OWS is defined in RFC 9110 sec 5.6.3 as SP (" ") or HTAB ("\t").
- */
-function trailingOWS(header, start, end) {
-    while (end > start) {
-        const char = header.charCodeAt(end - 1);
-        if (char !== SP && char !== HTAB)
-            break;
-        end--;
-    }
-    return end;
-}
-/**
- * Serialize a parameter value.
- */
-function qstring(str) {
-    if (TOKEN_REGEXP.test(str))
-        return str;
-    if (TEXT_REGEXP.test(str))
-        return `"${str.replace(QUOTE_REGEXP, "\\$&")}"`;
-    throw new TypeError(`Invalid parameter value: ${str}`);
-}
-//# sourceMappingURL=index.js.map
 
 /***/ }),
 
@@ -29569,10 +30342,8 @@ class Composer {
             }
         }
         if (afterDoc) {
-            for (let i = 0; i < this.errors.length; ++i)
-                doc.errors.push(this.errors[i]);
-            for (let i = 0; i < this.warnings.length; ++i)
-                doc.warnings.push(this.warnings[i]);
+            Array.prototype.push.apply(doc.errors, this.errors);
+            Array.prototype.push.apply(doc.warnings, this.warnings);
         }
         else {
             doc.errors = this.errors;
@@ -30498,7 +31269,7 @@ function doubleQuotedValue(source, onError) {
                     next = source[++i + 1];
             }
             else if (next === 'x' || next === 'u' || next === 'U') {
-                const length = next === 'x' ? 2 : next === 'u' ? 4 : 8;
+                const length = { x: 2, u: 4, U: 8 }[next];
                 res += parseCharCode(source, i + 1, length, onError);
                 i += length;
             }
@@ -30568,14 +31339,12 @@ function parseCharCode(source, offset, length, onError) {
     const cc = source.substr(offset, length);
     const ok = cc.length === length && /^[0-9a-fA-F]+$/.test(cc);
     const code = ok ? parseInt(cc, 16) : NaN;
-    try {
-        return String.fromCodePoint(code);
-    }
-    catch {
+    if (isNaN(code)) {
         const raw = source.substr(offset - 2, length + 2);
         onError(offset - 2, 'BAD_DQ_ESCAPE', `Invalid escape sequence ${raw}`);
         return raw;
     }
+    return String.fromCodePoint(code);
 }
 
 exports.resolveFlowScalar = resolveFlowScalar;
@@ -30993,7 +31762,7 @@ class Document {
             replacer = undefined;
         }
         const { aliasDuplicateObjects, anchorPrefix, flow, keepUndefined, onTagObj, tag } = options ?? {};
-        const { onAnchor, setAnchors, sourceObjects } = anchors.createNodeAnchors(this,
+        const { onAnchor, setAnchors, sourceObjects } = anchors.createNodeAnchors(this, 
         // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
         anchorPrefix || 'a');
         const ctx = {
@@ -31752,9 +32521,9 @@ __webpack_unused_export__ = cst;
 __webpack_unused_export__ = lexer.Lexer;
 __webpack_unused_export__ = lineCounter.LineCounter;
 __webpack_unused_export__ = parser.Parser;
-exports.qg = publicApi.parse;
+__webpack_unused_export__ = publicApi.parse;
 __webpack_unused_export__ = publicApi.parseAllDocuments;
-__webpack_unused_export__ = publicApi.parseDocument;
+exports.Tp = publicApi.parseDocument;
 __webpack_unused_export__ = publicApi.stringify;
 __webpack_unused_export__ = visit.visit;
 __webpack_unused_export__ = visit.visitAsync;
@@ -31814,8 +32583,6 @@ class Alias extends Node.NodeBase {
      * instance of the `source` anchor before this node.
      */
     resolve(doc, ctx) {
-        if (ctx?.maxAliasCount === 0)
-            throw new ReferenceError('Alias resolution is disabled');
         let nodes;
         if (ctx?.aliasResolveCache) {
             nodes = ctx.aliasResolveCache;
@@ -33489,7 +34256,7 @@ class Lexer {
             const n = (yield* this.pushCount(1)) + (yield* this.pushSpaces(true));
             this.indentNext = this.indentValue + 1;
             this.indentValue += n;
-            return 'block-start';
+            return yield* this.parseBlockStart();
         }
         return 'doc';
     }
@@ -33810,36 +34577,32 @@ class Lexer {
         return 0;
     }
     *pushIndicators() {
-        let n = 0;
-        loop: while (true) {
-            switch (this.charAt(0)) {
-                case '!':
-                    n += yield* this.pushTag();
-                    n += yield* this.pushSpaces(true);
-                    continue loop;
-                case '&':
-                    n += yield* this.pushUntil(isNotAnchorChar);
-                    n += yield* this.pushSpaces(true);
-                    continue loop;
-                case '-': // this is an error
-                case '?': // this is an error outside flow collections
-                case ':': {
-                    const inFlow = this.flowLevel > 0;
-                    const ch1 = this.charAt(1);
-                    if (isEmpty(ch1) || (inFlow && flowIndicatorChars.has(ch1))) {
-                        if (!inFlow)
-                            this.indentNext = this.indentValue + 1;
-                        else if (this.flowKey)
-                            this.flowKey = false;
-                        n += yield* this.pushCount(1);
-                        n += yield* this.pushSpaces(true);
-                        continue loop;
-                    }
+        switch (this.charAt(0)) {
+            case '!':
+                return ((yield* this.pushTag()) +
+                    (yield* this.pushSpaces(true)) +
+                    (yield* this.pushIndicators()));
+            case '&':
+                return ((yield* this.pushUntil(isNotAnchorChar)) +
+                    (yield* this.pushSpaces(true)) +
+                    (yield* this.pushIndicators()));
+            case '-': // this is an error
+            case '?': // this is an error outside flow collections
+            case ':': {
+                const inFlow = this.flowLevel > 0;
+                const ch1 = this.charAt(1);
+                if (isEmpty(ch1) || (inFlow && flowIndicatorChars.has(ch1))) {
+                    if (!inFlow)
+                        this.indentNext = this.indentValue + 1;
+                    else if (this.flowKey)
+                        this.flowKey = false;
+                    return ((yield* this.pushCount(1)) +
+                        (yield* this.pushSpaces(true)) +
+                        (yield* this.pushIndicators()));
                 }
             }
-            break loop;
         }
-        return n;
+        return 0;
     }
     *pushTag() {
         if (this.charAt(1) === '<') {
@@ -34025,14 +34788,6 @@ function getFirstKeyStartProps(prev) {
     }
     return prev.splice(i, prev.length);
 }
-function arrayPushArray(target, source) {
-    // May exhaust call stack with large `source` array
-    if (source.length < 1e5)
-        Array.prototype.push.apply(target, source);
-    else
-        for (let i = 0; i < source.length; ++i)
-            target.push(source[i]);
-}
 function fixFlowSeqItems(fc) {
     if (fc.start.type === 'flow-seq-start') {
         for (const it of fc.items) {
@@ -34045,12 +34800,12 @@ function fixFlowSeqItems(fc) {
                 delete it.key;
                 if (isFlowToken(it.value)) {
                     if (it.value.end)
-                        arrayPushArray(it.value.end, it.sep);
+                        Array.prototype.push.apply(it.value.end, it.sep);
                     else
                         it.value.end = it.sep;
                 }
                 else
-                    arrayPushArray(it.start, it.sep);
+                    Array.prototype.push.apply(it.start, it.sep);
                 delete it.sep;
             }
         }
@@ -34470,7 +35225,7 @@ class Parser {
                         const prev = map.items[map.items.length - 2];
                         const end = prev?.value?.end;
                         if (Array.isArray(end)) {
-                            arrayPushArray(end, it.start);
+                            Array.prototype.push.apply(end, it.start);
                             end.push(this.sourceToken);
                             map.items.pop();
                             return;
@@ -34685,7 +35440,7 @@ class Parser {
                         const prev = seq.items[seq.items.length - 2];
                         const end = prev?.value?.end;
                         if (Array.isArray(end)) {
-                            arrayPushArray(end, it.start);
+                            Array.prototype.push.apply(end, it.start);
                             end.push(this.sourceToken);
                             seq.items.pop();
                             return;
@@ -35822,18 +36577,18 @@ const isMergeKey = (ctx, key) => (merge.identify(key) ||
         merge.identify(key.value))) &&
     ctx?.doc.schema.tags.some(tag => tag.tag === merge.tag && tag.default);
 function addMergeToJSMap(ctx, map, value) {
-    const source = resolveAliasValue(ctx, value);
-    if (identity.isSeq(source))
-        for (const it of source.items)
+    value = ctx && identity.isAlias(value) ? value.resolve(ctx.doc) : value;
+    if (identity.isSeq(value))
+        for (const it of value.items)
             mergeValue(ctx, map, it);
-    else if (Array.isArray(source))
-        for (const it of source)
+    else if (Array.isArray(value))
+        for (const it of value)
             mergeValue(ctx, map, it);
     else
-        mergeValue(ctx, map, source);
+        mergeValue(ctx, map, value);
 }
 function mergeValue(ctx, map, value) {
-    const source = resolveAliasValue(ctx, value);
+    const source = ctx && identity.isAlias(value) ? value.resolve(ctx.doc) : value;
     if (!identity.isMap(source))
         throw new Error('Merge sources must be maps or map aliases');
     const srcMap = source.toJSON(null, ctx, Map);
@@ -35855,9 +36610,6 @@ function mergeValue(ctx, map, value) {
         }
     }
     return map;
-}
-function resolveAliasValue(ctx, value) {
-    return ctx && identity.isAlias(value) ? value.resolve(ctx.doc, ctx) : value;
 }
 
 exports.addMergeToJSMap = addMergeToJSMap;
@@ -36902,8 +37654,7 @@ function stringifyNumber({ format, minFractionDigits, tag, value }) {
     if (!format &&
         minFractionDigits &&
         (!tag || tag === 'tag:yaml.org,2002:float') &&
-        /^-?\d/.test(n) &&
-        !n.includes('e')) {
+        /^\d/.test(n)) {
         let i = n.indexOf('.');
         if (i < 0) {
             i = n.length;
@@ -37672,7 +38423,7 @@ exports.visitAsync = visitAsync;
 /************************************************************************/
 /******/ // The module cache
 /******/ var __webpack_module_cache__ = {};
-/******/
+/******/ 
 /******/ // The require function
 /******/ function __nccwpck_require__(moduleId) {
 /******/ 	// Check if module is in cache
@@ -37686,7 +38437,7 @@ exports.visitAsync = visitAsync;
 /******/ 		// no module.loaded needed
 /******/ 		exports: {}
 /******/ 	};
-/******/
+/******/ 
 /******/ 	// Execute the module function
 /******/ 	var threw = true;
 /******/ 	try {
@@ -37695,18 +38446,52 @@ exports.visitAsync = visitAsync;
 /******/ 	} finally {
 /******/ 		if(threw) delete __webpack_module_cache__[moduleId];
 /******/ 	}
-/******/
+/******/ 
 /******/ 	// Return the exports of the module
 /******/ 	return module.exports;
 /******/ }
-/******/
+/******/ 
 /************************************************************************/
+/******/ /* webpack/runtime/compat get default export */
+/******/ (() => {
+/******/ 	// getDefaultExport function for compatibility with non-harmony modules
+/******/ 	__nccwpck_require__.n = (module) => {
+/******/ 		var getter = module && module.__esModule ?
+/******/ 			() => (module['default']) :
+/******/ 			() => (module);
+/******/ 		__nccwpck_require__.d(getter, { a: getter });
+/******/ 		return getter;
+/******/ 	};
+/******/ })();
+/******/ 
+/******/ /* webpack/runtime/define property getters */
+/******/ (() => {
+/******/ 	// define getter functions for harmony exports
+/******/ 	__nccwpck_require__.d = (exports, definition) => {
+/******/ 		for(var key in definition) {
+/******/ 			if(__nccwpck_require__.o(definition, key) && !__nccwpck_require__.o(exports, key)) {
+/******/ 				Object.defineProperty(exports, key, { enumerable: true, get: definition[key] });
+/******/ 			}
+/******/ 		}
+/******/ 	};
+/******/ })();
+/******/ 
+/******/ /* webpack/runtime/hasOwnProperty shorthand */
+/******/ (() => {
+/******/ 	__nccwpck_require__.o = (obj, prop) => (Object.prototype.hasOwnProperty.call(obj, prop))
+/******/ })();
+/******/ 
 /******/ /* webpack/runtime/compat */
-/******/
+/******/ 
 /******/ if (typeof __nccwpck_require__ !== 'undefined') __nccwpck_require__.ab = new URL('.', import.meta.url).pathname.slice(import.meta.url.match(/^file:\/\/\/\w:/) ? 1 : 0, -1) + "/";
-/******/
+/******/ 
 /************************************************************************/
 var __webpack_exports__ = {};
+
+// EXPORTS
+__nccwpck_require__.d(__webpack_exports__, {
+  K: () => (/* binding */ runSummary)
+});
 
 ;// CONCATENATED MODULE: external "os"
 const external_os_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("os");
@@ -37732,7 +38517,7 @@ function utils_toCommandValue(input) {
  * @returns The command properties to send with the actual annotation command
  * See IssueCommandProperties: https://github.com/actions/runner/blob/main/src/Runner.Worker/ActionCommandManager.cs#L646
  */
-function utils_toCommandProperties(annotationProperties) {
+function toCommandProperties(annotationProperties) {
     if (!Object.keys(annotationProperties).length) {
         return {};
     }
@@ -38793,8 +39578,8 @@ class oidc_utils_OidcClient {
             const res = yield httpclient
                 .getJson(id_token_url)
                 .catch(error => {
-                throw new Error(`Failed to get ID Token. \n
-        Error Code : ${error.statusCode}\n
+                throw new Error(`Failed to get ID Token. \n 
+        Error Code : ${error.statusCode}\n 
         Error Message: ${error.message}`);
             });
             const id_token = (_a = res.result) === null || _a === void 0 ? void 0 : _a.value;
@@ -39104,7 +39889,7 @@ const _summary = new Summary();
  * @deprecated use `core.summary`
  */
 const markdownSummary = (/* unused pure expression or super */ null && (_summary));
-const summary = (/* unused pure expression or super */ null && (_summary));
+const summary_summary = _summary;
 //# sourceMappingURL=summary.js.map
 ;// CONCATENATED MODULE: ./node_modules/@actions/core/lib/path-utils.js
 
@@ -40543,7 +41328,7 @@ function core_debug(message) {
  * @param properties optional properties to add to the annotation.
  */
 function error(message, properties = {}) {
-    command_issueCommand('error', utils_toCommandProperties(properties), message instanceof Error ? message.toString() : message);
+    command_issueCommand('error', toCommandProperties(properties), message instanceof Error ? message.toString() : message);
 }
 /**
  * Adds a warning issue
@@ -40551,7 +41336,7 @@ function error(message, properties = {}) {
  * @param properties optional properties to add to the annotation.
  */
 function core_warning(message, properties = {}) {
-    command_issueCommand('warning', utils_toCommandProperties(properties), message instanceof Error ? message.toString() : message);
+    command_issueCommand('warning', toCommandProperties(properties), message instanceof Error ? message.toString() : message);
 }
 /**
  * Adds a notice issue
@@ -40559,7 +41344,7 @@ function core_warning(message, properties = {}) {
  * @param properties optional properties to add to the annotation.
  */
 function notice(message, properties = {}) {
-    issueCommand('notice', toCommandProperties(properties), message instanceof Error ? message.toString() : message);
+    command_issueCommand('notice', toCommandProperties(properties), message instanceof Error ? message.toString() : message);
 }
 /**
  * Writes info to log with console.log.
@@ -41156,7 +41941,9 @@ function expand(template, context) {
         }
         expression.split(/,/g).forEach(function(variable) {
           var tmp = /([^:\*]*)(?::(\d+)|(\*))?/.exec(variable);
-          values.push(getValues(context, operator, tmp[1], tmp[2] || tmp[3]));
+          values.push(
+            ...getValues(context, operator, tmp[1], tmp[2] || tmp[3])
+          );
         });
         if (operator && operator !== "+") {
           var separator = ",";
@@ -41267,8 +42054,298 @@ function withDefaults(oldDefaults, newDefaults) {
 var endpoint = withDefaults(null, DEFAULTS);
 
 
-// EXTERNAL MODULE: ./node_modules/content-type/dist/index.js
-var dist = __nccwpck_require__(4649);
+;// CONCATENATED MODULE: ./node_modules/content-type/dist/index.js
+/*!
+ * content-type
+ * Copyright(c) 2015 Douglas Christopher Wilson
+ * MIT Licensed
+ */
+const SP = 32; // " "
+const HTAB = 9; // "\t"
+const SEMI = 59; // ";"
+const EQ = 61; // "="
+const DQUOTE = 34; // '"'
+const BSLASH = 92; // "\\"
+const COMMA = 44; // ","
+const LOWER_CASE = 1;
+const OWS = 2;
+const SEMI_FLAG = 4;
+const COMMA_FLAG = 8;
+const TOKEN_FLAG = 16;
+const NON_ASCII = 0xff00;
+const CASE_FLAGS = LOWER_CASE | NON_ASCII;
+/**
+ * Character flags used to normalize HTTP field values while scanning.
+ * Out-of-range reads intentionally coerce to zero in bitwise expressions.
+ */
+const CHAR_MAP = new Uint8Array(0x100);
+CHAR_MAP[HTAB] |= OWS;
+CHAR_MAP[SP] |= OWS;
+CHAR_MAP[SEMI] |= SEMI_FLAG;
+CHAR_MAP[COMMA] |= COMMA_FLAG;
+for (let code = 0x80 /* non-ASCII */; code <= 0xff; code++) {
+    CHAR_MAP[code] |= LOWER_CASE;
+}
+for (const char of "!#$%&'*+-.^_`|~") {
+    CHAR_MAP[char.charCodeAt(0)] |= TOKEN_FLAG;
+}
+for (let code = 0x30 /* 0 */; code <= 0x39 /* 9 */; code++) {
+    CHAR_MAP[code] |= TOKEN_FLAG;
+}
+for (let code = 0x41 /* A */; code <= 0x5a /* Z */; code++) {
+    CHAR_MAP[code] |= LOWER_CASE | TOKEN_FLAG;
+}
+for (let code = 0x61 /* a */; code <= 0x7a /* z */; code++) {
+    CHAR_MAP[code] |= TOKEN_FLAG;
+}
+/**
+ * Null object perf optimization. Faster than `Object.create(null)` and `{ __proto__: null }`.
+ */
+const NullObject = /* @__PURE__ */ (() => {
+    const C = function () { };
+    C.prototype = Object.create(null);
+    return C;
+})();
+/**
+ * Validate a type string against RFC 9110.
+ */
+function isTypeValid(type, start = 0, end = type.length) {
+    let hasSlash = false;
+    for (let index = start; index < end; index++) {
+        const code = type.charCodeAt(index);
+        if (code === 47 /* / */) {
+            if (hasSlash || index === start || index >= end - 1)
+                return false;
+            hasSlash = true;
+        }
+        else if (!isTokenCode(code)) {
+            return false;
+        }
+    }
+    return hasSlash;
+}
+/**
+ * Validate a token against RFC 9110.
+ */
+function isTokenValid(token, start = 0, end = token.length) {
+    if (start >= end)
+        return false;
+    for (let index = start; index < end; index++) {
+        if (!isTokenCode(token.charCodeAt(index)))
+            return false;
+    }
+    return true;
+}
+/**
+ * Check whether a character code belongs to the token production in RFC 9110.
+ */
+function isTokenCode(code) {
+    return (CHAR_MAP[code] & TOKEN_FLAG) !== 0;
+}
+/**
+ * Serialize a parameter value.
+ */
+function parameterValue(str) {
+    const len = str.length;
+    if (len === 0)
+        return '""';
+    let index = 0;
+    while (index < len && isTokenCode(str.charCodeAt(index)))
+        index++;
+    if (index === len)
+        return str;
+    let result = '"';
+    let start = 0;
+    while (index < len) {
+        const code = str.charCodeAt(index);
+        if (code !== HTAB && (code < SP || code === 127 || code > 255)) {
+            throw new TypeError(`Invalid parameter value: ${str}`);
+        }
+        if (code === 34 /* " */ || code === 92 /* \\ */) {
+            result += `${str.slice(start, index)}\\`;
+            start = index;
+        }
+        index++;
+    }
+    return `${result}${str.slice(start)}"`;
+}
+/**
+ * Format an object into a `Content-Type` header.
+ */
+function format(obj) {
+    const { type, parameters } = obj;
+    if (!type || !isTypeValid(type)) {
+        throw new TypeError(`Invalid type: ${type}`);
+    }
+    let result = type;
+    if (parameters) {
+        for (const param of Object.keys(parameters)) {
+            if (!isTokenValid(param)) {
+                throw new TypeError(`Invalid parameter name: ${param}`);
+            }
+            result += `; ${param}=${parameterValue(parameters[param])}`;
+        }
+    }
+    return result;
+}
+/**
+ * Parse a `Content-Type` header.
+ */
+function dist_parse(header, options) {
+    const stopFlags = SEMI_FLAG | (options?.comma === true ? COMMA_FLAG : 0);
+    const len = header.length;
+    let valueStart = options?.start ?? 0;
+    while ((CHAR_MAP[header.charCodeAt(valueStart)] & OWS) !== 0) {
+        valueStart++;
+    }
+    let index = valueStart;
+    let typeFlags = 0;
+    let whitespace = -1;
+    let stop = options?.parameters === false ? COMMA_FLAG : 0;
+    while (index < len) {
+        const code = header.charCodeAt(index);
+        const flags = CHAR_MAP[code];
+        if ((flags & stopFlags) !== 0) {
+            stop |= flags & COMMA_FLAG;
+            break;
+        }
+        if ((flags & OWS) !== 0) {
+            if (whitespace === -1)
+                whitespace = index;
+        }
+        else {
+            whitespace = -1;
+        }
+        typeFlags |= (code & NON_ASCII) | flags;
+        index++;
+    }
+    const valueEnd = whitespace === -1 ? index : whitespace;
+    const value = header.slice(valueStart, valueEnd);
+    const type = (typeFlags & CASE_FLAGS) === 0 ? value : value.toLowerCase();
+    if (index === len || stop !== 0) {
+        return { type, index, parameters: new NullObject() };
+    }
+    return parseParameters(header, type, index, len, stopFlags);
+}
+/**
+ * Parses the parameters of a `Content-Type` header starting at the given index.
+ */
+function parseParameters(header, type, index, len, stopFlags) {
+    const parameters = new NullObject();
+    parameter: while (index < len) {
+        index++; // Skip over ;
+        while ((CHAR_MAP[header.charCodeAt(index)] & OWS) !== 0) {
+            index++;
+        }
+        const keyStart = index;
+        let keyFlags = 0;
+        let keyWhitespace = -1;
+        while (index < len) {
+            const code = header.charCodeAt(index);
+            const flags = CHAR_MAP[code];
+            if ((flags & stopFlags) !== 0) {
+                if ((flags & COMMA_FLAG) !== 0)
+                    break parameter;
+                continue parameter;
+            }
+            if (code === EQ) {
+                const keyEnd = keyWhitespace === -1 ? index : keyWhitespace;
+                const value = header.slice(keyStart, keyEnd);
+                const key = (keyFlags & CASE_FLAGS) === 0 ? value : value.toLowerCase();
+                index++;
+                while ((CHAR_MAP[header.charCodeAt(index)] & OWS) !== 0) {
+                    index++;
+                }
+                if (index < len && header.charCodeAt(index) === DQUOTE) {
+                    const quotedStart = ++index;
+                    let escaped = false;
+                    while (index < len) {
+                        const code = header.charCodeAt(index);
+                        if (code === DQUOTE) {
+                            if (parameters[key] === undefined) {
+                                parameters[key] = escaped
+                                    ? unescapeQuotedPairs(header, quotedStart, index)
+                                    : header.slice(quotedStart, index);
+                            }
+                            index++;
+                            let stop = 0;
+                            // Discard characters between quote and delimiter.
+                            while (index < len) {
+                                const code = header.charCodeAt(index);
+                                const flags = CHAR_MAP[code];
+                                if ((flags & stopFlags) !== 0) {
+                                    stop = flags & COMMA_FLAG;
+                                    break;
+                                }
+                                index++;
+                            }
+                            if (stop !== 0)
+                                break parameter;
+                            continue parameter;
+                        }
+                        if (code === BSLASH && index + 1 < len) {
+                            escaped = true;
+                            index += 2;
+                            continue;
+                        }
+                        index++;
+                    }
+                    continue parameter;
+                }
+                const valueStart = index;
+                let stop = 0;
+                let valueWhitespace = -1;
+                while (index < len) {
+                    const code = header.charCodeAt(index);
+                    const flags = CHAR_MAP[code];
+                    if ((flags & stopFlags) !== 0) {
+                        stop = flags & COMMA_FLAG;
+                        break;
+                    }
+                    if ((flags & OWS) !== 0) {
+                        if (valueWhitespace === -1)
+                            valueWhitespace = index;
+                    }
+                    else {
+                        valueWhitespace = -1;
+                    }
+                    index++;
+                }
+                if (parameters[key] === undefined) {
+                    const valueEnd = valueWhitespace === -1 ? index : valueWhitespace;
+                    parameters[key] = header.slice(valueStart, valueEnd);
+                }
+                if (stop !== 0)
+                    break parameter;
+                continue parameter;
+            }
+            if ((flags & OWS) !== 0) {
+                if (keyWhitespace === -1)
+                    keyWhitespace = index;
+            }
+            else {
+                keyWhitespace = -1;
+            }
+            keyFlags |= (code & NON_ASCII) | flags;
+            index++;
+        }
+    }
+    return { type, index, parameters };
+}
+/**
+ * Remove backslashes from quoted pairs in a known-terminated quoted string body.
+ */
+function unescapeQuotedPairs(str, start, end) {
+    let result = "";
+    for (let index = start; index < end; index++) {
+        if (str.charCodeAt(index) === BSLASH) {
+            result += str.slice(start, index);
+            start = ++index;
+        }
+    }
+    return result + str.slice(start, end);
+}
+//# sourceMappingURL=index.js.map
 ;// CONCATENATED MODULE: ./node_modules/json-with-bigint/json-with-bigint.js
 const intRegex = /^-?\d+$/;
 const noiseValue = /^-?\d+n+$/; // Noise - strings that match the custom format before being converted to it
@@ -41276,14 +42353,338 @@ const originalStringify = JSON.stringify;
 const originalParse = JSON.parse;
 const customFormat = /^-?\d+n$/;
 
-const bigIntsStringify = /([\[:])?"(-?\d+)n"($|([\\n]|\s)*(\s|[\\n])*[,\}\]])/g;
-const noiseStringify =
-  /([\[:])?("-?\d+n+)n("$|"([\\n]|\s)*(\s|[\\n])*[,\}\]])/g;
+const bigIntsStringify = /([\[:])?"(-?\d+)n"($|\s*[,\}\]])/g;
+const noiseStringify = /([\[:])?("-?\d+n+)n("$|"\s*[,\}\]])/g;
 
 /**
  * @typedef {(this: any, key: string | number | undefined, value: any) => any} Replacer
  * @typedef {(key: string | number | undefined, value: any, context?: { source: string }) => any} Reviver
  */
+
+/**
+ * Checks if a value is unstringifiable according to native JSON.stringify rules.
+ *
+ * @param {any} val The value to check.
+ * @returns {boolean} True if the value is undefined, a function, or a symbol.
+ */
+const isUnstringifiable = (val) =>
+  val === undefined || typeof val === "function" || typeof val === "symbol";
+
+/**
+ * Checks if a value is a native JSON.rawJSON object (Node.js 22+).
+ *
+ * @param {any} val The value to check.
+ * @returns {boolean} True if the value is a RawJSON instance.
+ */
+const isRawJSON = (val) =>
+  typeof JSON.isRawJSON === "function" && JSON.isRawJSON(val);
+
+/**
+ * Decodes custom-format BigInt strings and unescapes noise strings.
+ *
+ * @param {any} value Candidate value to decode.
+ * @returns {any} Converted BigInt, unescaped noise string, or original value.
+ */
+const decodeMarkedString = (value) => {
+  if (typeof value !== "string") return value;
+
+  if (customFormat.test(value)) return BigInt(value.slice(0, -1));
+
+  if (noiseValue.test(value)) return value.slice(0, -1);
+
+  return value;
+};
+
+/**
+ * Invokes a user reviver function if provided, preserving receiver and arguments.
+ *
+ * @param {Reviver | undefined} reviver Custom reviver callback.
+ * @param {any} thisArg Receiver value (`this`) for the callback.
+ * @param {string | number | undefined} key Current property key or array index.
+ * @param {any} value Current value.
+ * @param {{ source: string }} [context] Native JSON.parse reviver context when available.
+ * @returns {any} Transformed value or original value when reviver is absent.
+ */
+const applyUserReviver = (reviver, thisArg, key, value, context) => {
+  if (typeof reviver !== "function") return value;
+
+  return reviver.call(thisArg, key, value, context);
+};
+
+/**
+ * Iteratively converts a JS value to a JSON string.
+ * Used as a fallback when the native JSON.stringify hits the Maximum Call Stack size.
+ * Fully compliant with JSON formatting (space), replacers, and toJSON behaviors.
+ *
+ * @param {any} rootValue The value to stringify.
+ * @param {Replacer | Array<string | number> | null} [replacer] User's custom replacer function.
+ * @param {string | number} [spaceParam] Indentation for pretty-printing.
+ * @returns {string | undefined} The generated JSON string.
+ */
+const stringifyIteratively = (rootValue, replacer, spaceParam) => {
+  let space = "";
+
+  if (typeof spaceParam === "number") {
+    space = " ".repeat(Math.min(10, Math.max(0, Math.floor(spaceParam))));
+  } else if (typeof spaceParam === "string") {
+    space = spaceParam.slice(0, 10);
+  }
+
+  const isFunctionReplacer = typeof replacer === "function";
+  const propertyList = Array.isArray(replacer)
+    ? new Set(replacer.map(String))
+    : null;
+  const supportsRawJSON = "rawJSON" in JSON;
+
+  /**
+   * Prepares a value for stringification by resolving toJSON, applying custom replacers,
+   * handling BigInts/noise strings, and unwrapping primitive objects.
+   *
+   * @param {object|Array} parent The parent object or array holding the value.
+   * @param {string} key The key associated with the value.
+   * @param {any} val The raw value to process.
+   * @returns {any} The processed value ready for stringification.
+   */
+  const prepareVal = (parent, key, val) => {
+    const isObject = val !== null && typeof val === "object";
+    const hasToJSON = isObject && typeof val.toJSON === "function";
+
+    if (hasToJSON) {
+      val = val.toJSON(key);
+    }
+
+    if (isFunctionReplacer) {
+      val = replacer.call(parent, key, val);
+    }
+
+    const isPostReplacerObject = val !== null && typeof val === "object";
+
+    if (isPostReplacerObject) {
+      const isPrimitiveWrapper =
+        val instanceof Number ||
+        val instanceof String ||
+        val instanceof Boolean;
+
+      if (isPrimitiveWrapper) {
+        val = val.valueOf();
+      }
+    }
+
+    if (!supportsRawJSON && typeof val === "string" && noiseValue.test(val)) {
+      return val + "n";
+    }
+
+    if (typeof val === "bigint") {
+      if (supportsRawJSON) return JSON.rawJSON(val.toString());
+
+      return val.toString() + "n";
+    }
+
+    return val;
+  };
+
+  const rootProcessed = prepareVal({ "": rootValue }, "", rootValue);
+
+  if (isUnstringifiable(rootProcessed)) {
+    return undefined;
+  }
+
+  const isRootPrimitive =
+    rootProcessed === null || typeof rootProcessed !== "object";
+  const isRootNativeRawJSON = isRawJSON(rootProcessed);
+
+  if (isRootPrimitive || isRootNativeRawJSON) {
+    return originalStringify(rootProcessed);
+  }
+
+  const chunks = [];
+  let level = 0;
+
+  const stack = [
+    {
+      parent: { "": rootProcessed },
+      key: "",
+      val: rootProcessed,
+      isArray: Array.isArray(rootProcessed),
+      keys: Array.isArray(rootProcessed) ? null : Object.keys(rootProcessed),
+      index: 0,
+      first: true,
+    },
+  ];
+
+  const visited = new WeakSet([rootProcessed]);
+
+  while (stack.length > 0) {
+    const node = stack[stack.length - 1];
+
+    if (node.index === 0) {
+      chunks.push(node.isArray ? "[" : "{");
+      level++;
+    }
+
+    let isDone = false;
+
+    if (node.isArray) {
+      if (node.index < node.val.length) {
+        if (!node.first) chunks.push(",");
+
+        if (space) chunks.push("\n" + space.repeat(level));
+
+        const childRaw = node.val[node.index];
+        const childVal = prepareVal(node.val, String(node.index), childRaw);
+
+        if (isUnstringifiable(childVal)) {
+          chunks.push("null");
+          node.first = false;
+          node.index++;
+        } else {
+          const isComplexObject =
+            childVal !== null && typeof childVal === "object";
+          const isNativeRaw = isRawJSON(childVal);
+
+          if (isComplexObject && !isNativeRaw) {
+            if (visited.has(childVal)) {
+              throw new TypeError("Converting circular structure to JSON");
+            }
+
+            visited.add(childVal);
+
+            stack.push({
+              parent: node.val,
+              key: String(node.index),
+              val: childVal,
+              isArray: Array.isArray(childVal),
+              keys: Array.isArray(childVal) ? null : Object.keys(childVal),
+              index: 0,
+              first: true,
+            });
+
+            node.first = false;
+            node.index++;
+          } else {
+            chunks.push(originalStringify(childVal));
+            node.first = false;
+            node.index++;
+          }
+        }
+      } else {
+        isDone = true;
+      }
+    } else {
+      while (node.index < node.keys.length) {
+        const k = node.keys[node.index++];
+
+        const isFilteredOutByArray = propertyList && !propertyList.has(k);
+
+        if (isFilteredOutByArray) continue;
+
+        const childRaw = node.val[k];
+        const childVal = prepareVal(node.val, k, childRaw);
+
+        if (isUnstringifiable(childVal)) continue;
+
+        if (!node.first) chunks.push(",");
+
+        if (space) {
+          chunks.push("\n" + space.repeat(level) + originalStringify(k) + ": ");
+        } else {
+          chunks.push(originalStringify(k) + ":");
+        }
+
+        const isComplexObject =
+          childVal !== null && typeof childVal === "object";
+        const isNativeRaw = isRawJSON(childVal);
+
+        if (isComplexObject && !isNativeRaw) {
+          if (visited.has(childVal)) {
+            throw new TypeError("Converting circular structure to JSON");
+          }
+
+          visited.add(childVal);
+
+          stack.push({
+            parent: node.val,
+            key: k,
+            val: childVal,
+            isArray: Array.isArray(childVal),
+            keys: Array.isArray(childVal) ? null : Object.keys(childVal),
+            index: 0,
+            first: true,
+          });
+
+          node.first = false;
+
+          break; // Stop current loop level to process the newly pushed stack node
+        } else {
+          chunks.push(originalStringify(childVal));
+          node.first = false;
+        }
+      }
+
+      const isNodeFullyProcessed =
+        node.index >= node.keys.length && stack[stack.length - 1] === node;
+
+      if (isNodeFullyProcessed) {
+        isDone = true;
+      }
+    }
+
+    if (isDone) {
+      level--;
+
+      if (!node.first && space) chunks.push("\n" + space.repeat(level));
+
+      chunks.push(node.isArray ? "]" : "}");
+      visited.delete(node.val);
+      stack.pop();
+    }
+  }
+
+  return chunks.join("");
+};
+
+/**
+ * Builds a native JSON.stringify replacer callback that filters object keys by allowlist,
+ * invokes custom replacers on original values, marks noise strings, and maps BigInts.
+ *
+ * @param {Replacer | Array<string | number> | null | undefined} replacer User replacer function or property allowlist.
+ * @param {(val: bigint) => any} mapBigInt Mapper converting BigInt values to JSON.rawJSON or suffixed strings.
+ * @param {boolean} markNoise Whether to append an extra `"n"` to noise strings for fallback unescaping.
+ * @returns {(this: any, key: string, val: any) => any} Replacer callback for native JSON.stringify.
+ */
+const createStringifyReplacer = (replacer, mapBigInt, markNoise) => {
+  const isFunctionReplacer = typeof replacer === "function";
+  const propertyList = Array.isArray(replacer)
+    ? new Set(replacer.map(String))
+    : null;
+
+  return function (key, val) {
+    const isTopLevel = key === "";
+    const isPlainHolderObject =
+      typeof this === "object" && this !== null && !Array.isArray(this);
+    const isFilteredKey =
+      !isTopLevel &&
+      propertyList !== null &&
+      isPlainHolderObject &&
+      !propertyList.has(String(key));
+
+    if (isFilteredKey) return undefined;
+
+    if (isFunctionReplacer) {
+      val = replacer.call(this, key, val);
+    }
+
+    if (markNoise && typeof val === "string" && noiseValue.test(val)) {
+      return val + "n";
+    }
+
+    if (typeof val === "bigint") {
+      return mapBigInt(val);
+    }
+
+    return val;
+  };
+};
 
 /**
  * Converts a JavaScript value to a JSON string.
@@ -41296,55 +42697,62 @@ const noiseStringify =
  *
  * @param {*} value The value to convert to a JSON string.
  * @param {Replacer | Array<string | number> | null} [replacer]
- *   A function that alters the behavior of the stringification process,
- *   or an array of strings/numbers to indicate properties to exclude.
+ * A function that alters the behavior of the stringification process,
+ * or an array of strings/numbers to indicate properties to exclude.
  * @param {string | number} [space]
- *   A string or number to specify indentation or pretty-printing.
+ * A string or number to specify indentation or pretty-printing.
  * @returns {string} The JSON string representation.
  */
 const JSONStringify = (value, replacer, space) => {
-  if ("rawJSON" in JSON) {
-    return originalStringify(
+  try {
+    const supportsRawJSON = "rawJSON" in JSON;
+
+    if (supportsRawJSON) {
+      return originalStringify(
+        value,
+        createStringifyReplacer(
+          replacer,
+          (val) => JSON.rawJSON(val.toString()),
+          false,
+        ),
+        space,
+      );
+    }
+
+    // `0n` is falsy but must go through the BigInt path
+    if (!value && typeof value !== "bigint") {
+      return originalStringify(value, replacer, space);
+    }
+
+    const convertedToCustomJSON = originalStringify(
       value,
-      (key, value) => {
-        if (typeof value === "bigint") return JSON.rawJSON(value.toString());
-
-        if (typeof replacer === "function") return replacer(key, value);
-
-        if (Array.isArray(replacer) && replacer.includes(key)) return value;
-
-        return value;
-      },
+      createStringifyReplacer(replacer, (val) => val.toString() + "n", true),
       space,
     );
+
+    const processedJSON = convertedToCustomJSON.replace(
+      bigIntsStringify,
+      "$1$2$3",
+    ); // Delete one "n" off the end of every BigInt value
+
+    return processedJSON.replace(noiseStringify, "$1$2$3"); // Remove one "n" off the end of every noisy string
+  } catch (error) {
+    if (error instanceof RangeError) {
+      const convertedJSON = stringifyIteratively(value, replacer, space);
+
+      if (convertedJSON === undefined) return undefined;
+
+      const supportsRawJSON = "rawJSON" in JSON;
+
+      if (supportsRawJSON) return convertedJSON;
+
+      const processedJSON = convertedJSON.replace(bigIntsStringify, "$1$2$3");
+
+      return processedJSON.replace(noiseStringify, "$1$2$3");
+    }
+
+    throw error;
   }
-
-  if (!value) return originalStringify(value, replacer, space);
-
-  const convertedToCustomJSON = originalStringify(
-    value,
-    (key, value) => {
-      const isNoise = typeof value === "string" && noiseValue.test(value);
-
-      if (isNoise) return value.toString() + "n"; // Mark noise values with additional "n" to offset the deletion of one "n" during the processing
-
-      if (typeof value === "bigint") return value.toString() + "n";
-
-      if (typeof replacer === "function") return replacer(key, value);
-
-      if (Array.isArray(replacer) && replacer.includes(key)) return value;
-
-      return value;
-    },
-    space,
-  );
-  const processedJSON = convertedToCustomJSON.replace(
-    bigIntsStringify,
-    "$1$2$3",
-  ); // Delete one "n" off the end of every BigInt value
-  const denoisedJSON = processedJSON.replace(noiseStringify, "$1$2$3"); // Remove one "n" off the end of every noisy string
-
-  return denoisedJSON;
 };
 
 const featureCache = new Map();
@@ -41389,17 +42797,15 @@ const isContextSourceSupported = () => {
  * @param {Reviver} [userReviver] User's custom reviver function.
  * @returns {any} The transformed value.
  */
-const convertMarkedBigIntsReviver = (key, value, context, userReviver) => {
-  const isCustomFormatBigInt =
-    typeof value === "string" && customFormat.test(value);
-  if (isCustomFormatBigInt) return BigInt(value.slice(0, -1));
+const convertMarkedBigIntsReviver = function (
+  key,
+  value,
+  context,
+  userReviver,
+) {
+  value = decodeMarkedString(value);
 
-  const isNoiseValue = typeof value === "string" && noiseValue.test(value);
-  if (isNoiseValue) return value.slice(0, -1);
-
-  if (typeof userReviver !== "function") return value;
-
-  return userReviver(key, value, context);
+  return applyUserReviver(userReviver, this, key, value, context);
 };
 
 /**
@@ -41414,26 +42820,110 @@ const convertMarkedBigIntsReviver = (key, value, context, userReviver) => {
  * @returns {any} Parsed JavaScript value.
  */
 const JSONParseV2 = (text, reviver) => {
-  return JSON.parse(text, (key, value, context) => {
+  return JSON.parse(text, function (key, value, context) {
+    const isNumber = typeof value === "number";
     const isBigNumber =
-      typeof value === "number" &&
+      isNumber &&
       (value > Number.MAX_SAFE_INTEGER || value < Number.MIN_SAFE_INTEGER);
-    const isInt = context && intRegex.test(context.source);
-    const isBigInt = isBigNumber && isInt;
+    const hasSource =
+      context !== undefined && typeof context.source === "string";
+    const isIntSource = hasSource && intRegex.test(context.source);
+    const isBigInt = isBigNumber && isIntSource;
 
-    if (isBigInt) return BigInt(context.source);
+    if (isBigInt) value = BigInt(context.source);
 
-    if (typeof reviver !== "function") return value;
-
-    return reviver(key, value, context);
+    return applyUserReviver(reviver, this, key, value, context);
   });
 };
 
 const MAX_INT = Number.MAX_SAFE_INTEGER.toString();
 const MAX_DIGITS = MAX_INT.length;
 const stringsOrLargeNumbers =
-  /"(?:\\.|[^"])*"|-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/g;
+  /"(?:[^"\\]|\\.)*"|-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/g;
 const noiseValueWithQuotes = /^"-?\d+n+"$/; // Noise - strings that match the custom format before being converted to it
+
+/**
+ * Iteratively traverses the parsed object bottom-up (post-order),
+ * emulating the native JSON.parse reviver behavior.
+ * This avoids Call Stack overflows (RangeError) on deeply nested structures.
+ *
+ * @param {any} parsed The natively parsed JSON object.
+ * @param {Reviver} [userReviver] User's custom reviver function.
+ * @returns {any} The fully processed object.
+ */
+const applyReviverIteratively = (parsed, userReviver) => {
+  const rootHolder = { "": parsed };
+  const stack = [{ parent: rootHolder, key: "", visited: false }];
+
+  while (stack.length > 0) {
+    const node = stack[stack.length - 1];
+
+    if (!node.visited) {
+      node.visited = true;
+
+      const value = node.parent[node.key];
+      const isComplexObject = value !== null && typeof value === "object";
+
+      if (isComplexObject) {
+        const keys = Object.keys(value);
+
+        for (let i = keys.length - 1; i >= 0; i--) {
+          stack.push({ parent: value, key: keys[i], visited: false });
+        }
+      }
+    } else {
+      const { parent, key } = node;
+      let value = decodeMarkedString(parent[key]);
+
+      value = applyUserReviver(userReviver, parent, key, value);
+
+      const isDeleted = value === undefined;
+
+      if (isDeleted) {
+        delete parent[key];
+      } else {
+        parent[key] = value;
+      }
+
+      stack.pop();
+    }
+  }
+
+  return rootHolder[""];
+};
+
+/**
+ * Pre-processes the JSON string to mark large numbers with an 'n' suffix.
+ *
+ * @param {string} text The raw JSON string.
+ * @returns {string} The serialized string with marked BigInts.
+ */
+const serializeBigInts = (text) => {
+  return text.replace(
+    stringsOrLargeNumbers,
+    (match, digits, fractional, exponential) => {
+      const isString = match[0] === '"';
+      const isNoise = isString && noiseValueWithQuotes.test(match);
+
+      if (isNoise) return match.substring(0, match.length - 1) + 'n"'; // Mark noise values with additional "n" to offset the deletion of one "n" during the processing
+
+      const hasFractionalOrExponential = fractional || exponential;
+
+      // With a fixed number of digits, we can correctly use lexicographical comparison to do a numeric comparison
+      const isLessThanMaxSafeInt =
+        digits &&
+        (digits.length < MAX_DIGITS ||
+          (digits.length === MAX_DIGITS && digits <= MAX_INT));
+
+      const isStandardValue =
+        isString || hasFractionalOrExponential || isLessThanMaxSafeInt;
+
+      if (isStandardValue) return match;
+
+      return '"' + match + 'n"';
+    },
+  );
+};
 
 /**
  * Converts a JSON string into a JavaScript value.
@@ -41446,42 +42936,41 @@ const noiseValueWithQuotes = /^"-?\d+n+"$/; // Noise - strings that match the cu
  *
  * @param {string} text A valid JSON string.
  * @param {Reviver} [reviver]
- *   A function that transforms the results. This function is called for each member
- *   of the object. If a member contains nested objects, the nested objects are
- *   transformed before the parent object is.
+ * A function that transforms the results. This function is called for each member
+ * of the object. If a member contains nested objects, the nested objects are
+ * transformed before the parent object is.
  * @returns {any} The parsed JavaScript value.
  * @throws {SyntaxError} If text is not valid JSON.
  */
 const JSONParse = (text, reviver) => {
-  if (!text) return originalParse(text, reviver);
+  // Native JSON.parse coerces non-string input via toString, so delegate to it
+  if (typeof text !== "string" || !text) return originalParse(text, reviver);
 
-  if (isContextSourceSupported()) return JSONParseV2(text, reviver); // Shortcut to a faster (2x) and simpler version
+  try {
+    if (isContextSourceSupported()) return JSONParseV2(text, reviver); // Shortcut to a faster (2x) and simpler version
 
-  // Find and mark big numbers with "n"
-  const serializedData = text.replace(
-    stringsOrLargeNumbers,
-    (text, digits, fractional, exponential) => {
-      const isString = text[0] === '"';
-      const isNoise = isString && noiseValueWithQuotes.test(text);
+    // Find and mark big numbers with "n"
+    const serializedData = serializeBigInts(text);
 
-      if (isNoise) return text.substring(0, text.length - 1) + 'n"'; // Mark noise values with additional "n" to offset the deletion of one "n" during the processing
+    return originalParse(serializedData, function (key, value, context) {
+      return convertMarkedBigIntsReviver.call(
+        this,
+        key,
+        value,
+        context,
+        reviver,
+      );
+    });
+  } catch (error) {
+    if (error instanceof RangeError) {
+      const serializedData = serializeBigInts(text);
+      const parsed = originalParse(serializedData);
 
-      const isFractionalOrExponential = fractional || exponential;
-      const isLessThanMaxSafeInt =
-        digits &&
-        (digits.length < MAX_DIGITS ||
-          (digits.length === MAX_DIGITS && digits <= MAX_INT)); // With a fixed number of digits, we can correctly use lexicographical comparison to do a numeric comparison
+      return applyReviverIteratively(parsed, reviver);
+    }
 
-      if (isString || isFractionalOrExponential || isLessThanMaxSafeInt)
-        return text;
-
-      return '"' + text + 'n"';
-    },
-  );
-
-  return originalParse(serializedData, (key, value, context) =>
-    convertMarkedBigIntsReviver(key, value, context, reviver),
-  );
+    throw error;
+  }
 };
 
 
@@ -41535,7 +43024,7 @@ class RequestError extends Error {
 
 
 // pkg/dist-src/version.js
-var dist_bundle_VERSION = "10.0.10";
+var dist_bundle_VERSION = "10.0.19";
 
 // pkg/dist-src/defaults.js
 var defaults_default = {
@@ -41613,10 +43102,7 @@ async function fetchWrapper(requestOptions) {
   }
   const status = fetchResponse.status;
   const url = fetchResponse.url;
-  const responseHeaders = {};
-  for (const [key, value] of fetchResponse.headers) {
-    responseHeaders[key] = value;
-  }
+  const responseHeaders = Object.fromEntries(fetchResponse.headers);
   const octokitResponse = {
     url,
     status,
@@ -41664,7 +43150,7 @@ async function getResponseData(response) {
   if (!contentType) {
     return response.text().catch(noop);
   }
-  const mimetype = (0,dist/* parse */.qg)(contentType);
+  const mimetype = dist_parse(contentType);
   if (isJSONResponse(mimetype)) {
     let text = "";
     try {
@@ -41673,7 +43159,10 @@ async function getResponseData(response) {
     } catch (err) {
       return text;
     }
-  } else if (mimetype.type.startsWith("text/") || mimetype.parameters.charset?.toLowerCase() === "utf-8") {
+  } else if (mimetype.type.startsWith("text/") || // `application/octet-stream` is the canonical "arbitrary binary" type
+  // (RFC 2046) and must never be decoded as text, even when the response
+  // carries a (misleading) `charset=utf-8` parameter — see #751.
+  mimetype.parameters.charset?.toLowerCase() === "utf-8" && mimetype.type !== "application/octet-stream") {
     return response.text().catch(noop);
   } else {
     return response.arrayBuffer().catch(
@@ -41683,7 +43172,7 @@ async function getResponseData(response) {
   }
 }
 function isJSONResponse(mimetype) {
-  return mimetype.type === "application/json" || mimetype.type === "application/scim+json";
+  return mimetype.type === "application/json" || mimetype.type === "application/graphql-response+json" || mimetype.type === "application/scim+json";
 }
 function toErrorMessage(data) {
   if (typeof data === "string") {
@@ -41692,11 +43181,12 @@ function toErrorMessage(data) {
   if (data instanceof ArrayBuffer) {
     return "Unknown error";
   }
-  if ("message" in data) {
-    const suffix = "documentation_url" in data ? ` - ${data.documentation_url}` : "";
-    return Array.isArray(data.errors) ? `${data.message}: ${data.errors.map((v) => JSON.stringify(v)).join(", ")}${suffix}` : `${data.message}${suffix}`;
+  if (typeof data === "object" && data !== null && "message" in data) {
+    const objectData = data;
+    const suffix = "documentation_url" in objectData ? ` - ${objectData.documentation_url}` : "";
+    return Array.isArray(objectData.errors) ? `${objectData.message}: ${objectData.errors.map((v) => JSONStringify(v)).join(", ")}${suffix}` : `${objectData.message}${suffix}`;
   }
-  return `Unknown error: ${JSON.stringify(data)}`;
+  return `Unknown error: ${JSONStringify(data)}`;
 }
 
 // pkg/dist-src/with-defaults.js
@@ -41761,6 +43251,9 @@ var GraphqlResponseError = class extends Error {
       Error.captureStackTrace(this, this.constructor);
     }
   }
+  request;
+  headers;
+  response;
   name = "GraphqlResponseError";
   errors;
   data;
@@ -41856,6 +43349,7 @@ function withCustomRequest(customRequest) {
   });
 }
 
+/* v8 ignore if -- @preserve */
 
 ;// CONCATENATED MODULE: ./node_modules/@octokit/auth-token/dist-bundle/index.js
 // pkg/dist-src/is-jwt.js
@@ -41913,7 +43407,7 @@ var createTokenAuth = function createTokenAuth2(token) {
 
 
 ;// CONCATENATED MODULE: ./node_modules/@octokit/core/dist-src/version.js
-const version_VERSION = "7.0.6";
+const version_VERSION = "7.0.8";
 
 
 ;// CONCATENATED MODULE: ./node_modules/@octokit/core/dist-src/index.js
@@ -44970,13 +46464,151 @@ function getOctokit(token, options, ...additionalPlugins) {
 }
 //# sourceMappingURL=github.js.map
 // EXTERNAL MODULE: ./node_modules/yaml/dist/index.js
-var yaml_dist = __nccwpck_require__(8815);
+var dist = __nccwpck_require__(8815);
+;// CONCATENATED MODULE: ./src/lib/checkout-path.ts
+/**
+ * Paths from repository config are attacker-controlled in a pull request
+ * checkout. A lexical check is not enough: a committed symlink such as
+ * `.vertaaux-baseline.json -> /home/runner/.ssh/id_rsa` stays "inside" by name
+ * (#1158). Resolve symlinks first, then require the real path to stay inside
+ * the real checkout. For a file that does not exist yet (a baseline about to
+ * be written), the nearest existing parent directory is checked instead; a
+ * dangling symlink counts as existing and is refused, since writing to it
+ * would create its target wherever it points.
+ */
+
+
+const GIT_DIR = ".git";
+// macOS and Windows file systems ignore case by default, and Windows also
+// answers to 8.3 short names such as GIT~1 (#1217).
+const CASE_INSENSITIVE_PLATFORMS = new Set(["darwin", "win32"]);
+const WINDOWS_SHORT_GIT_NAME = /^git~\d+$/i;
+// Win32 drops trailing dots and spaces from a name, and `name:stream` opens an
+// NTFS stream of `name`, so `.git.` and `.git::$INDEX_ALLOCATION` reach `.git`.
+const WINDOWS_TRAILING_DOTS_AND_SPACES = /[. ]+$/;
+/** Whether a path relative to the checkout enters the git directory on `platform`. */
+function isInsideGitDir(relativePath, platform = process.platform) {
+    const separator = platform === "win32" ? /[\\/]/ : /\//;
+    return relativePath.split(separator).some((segment) => isGitDirName(segment, platform));
+}
+/** Whether a path segment names the git directory on `platform`. */
+function isGitDirName(segment, platform = process.platform) {
+    if (!CASE_INSENSITIVE_PLATFORMS.has(platform))
+        return segment === GIT_DIR;
+    const name = platform === "win32" ? toWin32BaseName(segment) : segment;
+    if (name.toLowerCase() === GIT_DIR)
+        return true;
+    return platform === "win32" && WINDOWS_SHORT_GIT_NAME.test(name);
+}
+function toWin32BaseName(segment) {
+    const streamStart = segment.indexOf(":");
+    const name = streamStart === -1 ? segment : segment.slice(0, streamStart);
+    return name.replace(WINDOWS_TRAILING_DOTS_AND_SPACES, "");
+}
+/**
+ * `basenamePattern` is re-checked against the resolved file: an allowed name
+ * can be a link to a file with any other name inside the checkout.
+ */
+function resolveInsideCheckout(relativePath, label, basenamePattern) {
+    const checkout = external_fs_namespaceObject.realpathSync(external_path_namespaceObject.resolve(process.cwd()));
+    const lexical = external_path_namespaceObject.resolve(checkout, relativePath);
+    if (!isInside(checkout, lexical)) {
+        throw new Error(`${label} must resolve inside the repository checkout (got: ${relativePath})`);
+    }
+    const real = realpathOfExistingPrefix(lexical);
+    if (real === null || !isInside(checkout, real)) {
+        throw new Error(`${label} must not point outside the repository checkout through a symlink (got: ${relativePath})`);
+    }
+    // A link to `.git/config` stays inside the checkout, but a baseline write
+    // there would rewrite git metadata on the runner (#1203).
+    if (isInsideGitDir(external_path_namespaceObject.relative(checkout, real))) {
+        throw new Error(`${label} must not point into the .git directory (got: ${relativePath})`);
+    }
+    if (basenamePattern && !basenamePattern.test(external_path_namespaceObject.basename(real))) {
+        throw new Error(`${label} must point to a file named like ${basenamePattern} (got: ${relativePath})`);
+    }
+    return real;
+}
+/**
+ * Read a path from resolveInsideCheckout without following a symlink swapped
+ * in after the check, and only if it is a regular file. O_NOFOLLOW is
+ * POSIX-only; on Windows the flag is 0 and the earlier check is the guard.
+ */
+function readFileNoFollow(realPath) {
+    const fd = external_fs_namespaceObject.openSync(realPath, external_fs_namespaceObject.constants.O_RDONLY | (external_fs_namespaceObject.constants.O_NOFOLLOW ?? 0));
+    try {
+        if (!external_fs_namespaceObject.fstatSync(fd).isFile()) {
+            throw new Error(`Not a regular file: ${realPath}`);
+        }
+        return external_fs_namespaceObject.readFileSync(fd, "utf-8");
+    }
+    finally {
+        external_fs_namespaceObject.closeSync(fd);
+    }
+}
+/** The real path of `target`, or null when a symlink on the way does not resolve. */
+function realpathOfExistingPrefix(target) {
+    const missing = [];
+    let current = target;
+    for (;;) {
+        try {
+            return external_path_namespaceObject.join(external_fs_namespaceObject.realpathSync(current), ...missing.reverse());
+        }
+        catch (error) {
+            if (!isNotFound(error))
+                throw error;
+            if (existsWithoutFollowing(current))
+                return null;
+            const parent = external_path_namespaceObject.dirname(current);
+            if (parent === current)
+                return target;
+            missing.push(external_path_namespaceObject.basename(current));
+            current = parent;
+        }
+    }
+}
+function existsWithoutFollowing(target) {
+    try {
+        external_fs_namespaceObject.lstatSync(target);
+        return true;
+    }
+    catch (error) {
+        if (isNotFound(error))
+            return false;
+        throw error;
+    }
+}
+function isNotFound(error) {
+    const code = error?.code;
+    return code === "ENOENT" || code === "ENOTDIR";
+}
+/**
+ * Write `content` to a path from resolveInsideCheckout without following a
+ * symlink swapped in after the check. O_NOFOLLOW is POSIX-only; on Windows the
+ * flag is 0 and the earlier check is the guard.
+ */
+function checkout_path_writeFileNoFollow(realPath, content) {
+    const flags = external_fs_namespaceObject.constants.O_WRONLY | external_fs_namespaceObject.constants.O_CREAT | external_fs_namespaceObject.constants.O_TRUNC | (external_fs_namespaceObject.constants.O_NOFOLLOW ?? 0);
+    const fd = external_fs_namespaceObject.openSync(realPath, flags, 0o644);
+    try {
+        external_fs_namespaceObject.writeFileSync(fd, content, "utf-8");
+    }
+    finally {
+        external_fs_namespaceObject.closeSync(fd);
+    }
+}
+function isInside(root, target) {
+    const relative = external_path_namespaceObject.relative(root, target);
+    return relative === "" || (relative !== ".." && !relative.startsWith(`..${external_path_namespaceObject.sep}`) && !external_path_namespaceObject.isAbsolute(relative));
+}
+
 ;// CONCATENATED MODULE: ./src/config.ts
 /**
  * Config module for VertaaUX GitHub Action
  * Handles .vertaaux.yml configuration file parsing and merging
  */
 /* eslint-disable security/detect-non-literal-fs-filename -- config paths are constrained to .vertaaux.yml / .vertaaux.yaml or an explicit user-supplied configFile, and baseline paths are validated by validateBaselineFile() */
+
 
 
 
@@ -45039,12 +46671,7 @@ function validateConfigFile(input, source) {
  * mirroring the `resolveBaselinePath` pattern in `baseline.ts`.
  */
 function resolveConfigPath(configPath) {
-    const cwd = external_path_namespaceObject.resolve(process.cwd());
-    const filePath = external_path_namespaceObject.resolve(cwd, configPath);
-    if (filePath !== cwd && !filePath.startsWith(cwd + external_path_namespaceObject.sep)) {
-        throw new Error(`config path must resolve inside the repository checkout (got: ${filePath})`);
-    }
-    return filePath;
+    return resolveInsideCheckout(configPath, "config path", CONFIG_BASENAME_PATTERN);
 }
 // Default configuration values
 const config_DEFAULTS = {
@@ -45058,29 +46685,51 @@ const config_DEFAULTS = {
     updateBaselineOnMain: true,
     mode: "basic",
 };
-/**
- * Parse YAML-format thresholds from action input string
- */
-function parseThresholdsInput(input) {
-    if (!input?.trim()) {
-        return {};
-    }
-    try {
-        const parsed = yaml_dist/* parse */.qg(input);
-        if (typeof parsed !== "object" || parsed === null) {
-            return {};
-        }
-        return parsed;
-    }
-    catch (error) {
-        core_warning(`Failed to parse thresholds YAML: ${error}`);
-        return {};
-    }
+const SCORE_KEYS = new Set(["overall", "usability", "accessibility", "clarity"]);
+// The CLI and Action share .vertaaux.yml. Accept the CLI's VertaauxConfig
+// fields as well, so a misspelled gate cannot silently become a no-op.
+const FILE_KEYS = new Set([
+    "version", "threshold", "thresholds", "fail_on_critical", "fail_on_regression",
+    "regression_threshold", "comment_on_pr", "update_existing_comment",
+    "baseline_file", "update_baseline_on_main", "mode",
+    "$schema", "apiKey", "defaultUrl", "profile", "profiles", "output", "failOn",
+    "baseline", "ci", "timeout", "interval",
+]);
+function isMapping(value) {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-/**
- * Load configuration from .vertaaux.yml file
- * Returns empty config if file doesn't exist
- */
+function parseThreshold(value, source) {
+    const numeric = typeof value === "string" && /^(?:\d+|\d*\.\d+)$/.test(value.trim())
+        ? Number(value)
+        : value;
+    if (typeof numeric !== "number" || !Number.isFinite(numeric) || numeric < 0 || numeric > 100) {
+        throw new Error(`${source} must be a number from 0 to 100`);
+    }
+    return numeric;
+}
+function readThresholds(value) {
+    if (!isMapping(value) || Object.keys(value).some((key) => !SCORE_KEYS.has(key))) {
+        throw new Error("thresholds must map overall, usability, accessibility or clarity to scores");
+    }
+    return Object.fromEntries(Object.entries(value).map(([key, score]) => [key, parseThreshold(score, `${key} threshold`)]));
+}
+// Never include parser diagnostics or user-provided YAML in workflow logs.
+function parseDocument(input, source) {
+    let parsed;
+    try {
+        const document = dist/* parseDocument */.Tp(input);
+        if (document.errors.length || document.warnings.length)
+            throw new Error();
+        parsed = document.toJS();
+    }
+    catch {
+        throw new Error(`Failed to parse ${source}`);
+    }
+    if (!isMapping(parsed))
+        throw new Error(`${source} must be a YAML mapping`);
+    return parsed;
+}
+/** Missing auto-discovered files use defaults. An explicit path is required to exist. */
 function loadConfig(configPath) {
     // Layer 1: validate user-supplied path. The default paths are constants
     // and don't need this; only an explicit `config-file` input does.
@@ -45095,40 +46744,29 @@ function loadConfig(configPath) {
         // site changes in the future), reject anything that resolves outside
         // the repository checkout.
         const resolvedPath = resolveConfigPath(tryPath);
-        if (external_fs_namespaceObject.existsSync(resolvedPath)) {
-            try {
-                const content = external_fs_namespaceObject.readFileSync(resolvedPath, "utf-8");
-                const parsed = yaml_dist/* parse */.qg(content);
-                if (typeof parsed !== "object" || parsed === null) {
-                    core_warning(`Invalid config file format: ${resolvedPath}`);
-                    return {};
-                }
-                core_debug(`Loaded config from: ${resolvedPath}`);
-                return parsed;
-            }
-            catch {
-                // Intentionally drop the error contents. The yaml parser surfaces
-                // file content snippets in its error messages (line context around
-                // the parse failure), which would partially defeat the path-
-                // traversal mitigation if the file happens to contain secrets
-                // (e.g. /proc/self/environ, .env). Log the path only.
-                core_warning(`Failed to parse config file at ${resolvedPath}`);
-                return {};
-            }
+        if (!external_fs_namespaceObject.existsSync(resolvedPath))
+            continue;
+        const parsed = parseDocument(readFileNoFollow(resolvedPath), `config file at ${resolvedPath}`);
+        if (Object.keys(parsed).some((key) => !FILE_KEYS.has(key))) {
+            throw new Error("Unknown config setting. Check Action and CLI field names.");
         }
+        core_debug(`Loaded config from: ${resolvedPath}`);
+        return parsed;
     }
+    if (validatedConfigPath)
+        throw new Error("Requested config-file was not found");
     core_debug("No config file found, using defaults");
     return {};
 }
-/**
- * Parse boolean from string input
- * Returns default value if input is empty or invalid
- */
-function parseBool(value, defaultValue) {
-    if (value === undefined || value === "") {
-        return defaultValue;
+function booleanSetting(value, name, fallback) {
+    if (value === undefined)
+        return fallback;
+    if (typeof value === "boolean")
+        return value;
+    if (typeof value === "string" && /^(true|false)$/i.test(value)) {
+        return value.toLowerCase() === "true";
     }
-    return value.toLowerCase() !== "false";
+    throw new Error(`${name} must be true or false`);
 }
 /**
  * Merge config file with action inputs
@@ -45136,64 +46774,41 @@ function parseBool(value, defaultValue) {
  * Config file takes precedence over defaults
  */
 function mergeConfig(fileConfig, inputs) {
-    // Start with defaults
-    const config = { ...config_DEFAULTS };
-    // Apply file config (second priority)
-    if (fileConfig.thresholds) {
-        config.thresholds = { ...config.thresholds, ...fileConfig.thresholds };
-    }
-    if (fileConfig.fail_on_critical !== undefined) {
-        config.failOnCritical = fileConfig.fail_on_critical;
-    }
-    if (fileConfig.fail_on_regression !== undefined) {
-        config.failOnRegression = fileConfig.fail_on_regression;
-    }
-    if (fileConfig.regression_threshold !== undefined) {
-        config.regressionThreshold = fileConfig.regression_threshold;
-    }
-    if (fileConfig.comment_on_pr !== undefined) {
-        config.commentOnPr = fileConfig.comment_on_pr;
-    }
-    if (fileConfig.update_existing_comment !== undefined) {
-        config.updateExistingComment = fileConfig.update_existing_comment;
-    }
-    if (fileConfig.baseline_file) {
-        config.baselineFile = validateBaselineFile(fileConfig.baseline_file, "baseline_file (config)");
-    }
-    if (fileConfig.update_baseline_on_main !== undefined) {
-        config.updateBaselineOnMain = fileConfig.update_baseline_on_main;
-    }
-    if (fileConfig.mode) {
-        config.mode = fileConfig.mode;
-    }
-    // Apply action inputs (highest priority)
-    if (inputs.threshold) {
-        const value = parseInt(inputs.threshold, 10);
-        if (!isNaN(value)) {
-            config.thresholds.overall = value;
+    // .vertaaux.yml may also contain CLI settings. Read only the Action fields.
+    const thresholds = fileConfig.thresholds === undefined
+        ? {}
+        : readThresholds(fileConfig.thresholds);
+    if (fileConfig.threshold !== undefined) {
+        if (thresholds.overall !== undefined) {
+            throw new Error("Use either threshold or thresholds.overall in the config file");
         }
+        thresholds.overall = parseThreshold(fileConfig.threshold, "threshold");
     }
+    if (inputs.threshold)
+        thresholds.overall = parseThreshold(inputs.threshold, "threshold input");
     if (inputs.thresholds) {
-        const parsed = parseThresholdsInput(inputs.thresholds);
-        config.thresholds = { ...config.thresholds, ...parsed };
+        Object.assign(thresholds, readThresholds(parseDocument(inputs.thresholds, "thresholds input")));
     }
-    if (inputs.failOnCritical !== undefined && inputs.failOnCritical !== "") {
-        config.failOnCritical = parseBool(inputs.failOnCritical, config.failOnCritical);
-    }
-    if (inputs.failOnRegression !== undefined && inputs.failOnRegression !== "") {
-        config.failOnRegression = parseBool(inputs.failOnRegression, config.failOnRegression);
-    }
-    if (inputs.commentOnPr !== undefined && inputs.commentOnPr !== "") {
-        config.commentOnPr = parseBool(inputs.commentOnPr, config.commentOnPr);
-    }
-    if (inputs.updateBaseline !== undefined && inputs.updateBaseline !== "") {
-        config.updateBaselineOnMain = parseBool(inputs.updateBaseline, config.updateBaselineOnMain);
+    const config = {
+        ...config_DEFAULTS,
+        thresholds,
+        failOnCritical: booleanSetting(inputs.failOnCritical || fileConfig.fail_on_critical, "fail-on-critical", config_DEFAULTS.failOnCritical),
+        failOnRegression: booleanSetting(inputs.failOnRegression || fileConfig.fail_on_regression, "fail-on-regression", config_DEFAULTS.failOnRegression),
+        commentOnPr: booleanSetting(inputs.commentOnPr || fileConfig.comment_on_pr, "comment-on-pr", config_DEFAULTS.commentOnPr),
+        updateExistingComment: booleanSetting(fileConfig.update_existing_comment, "update_existing_comment", config_DEFAULTS.updateExistingComment),
+        updateBaselineOnMain: booleanSetting(inputs.updateBaseline || fileConfig.update_baseline_on_main, "update-baseline", config_DEFAULTS.updateBaselineOnMain),
+        regressionThreshold: fileConfig.regression_threshold === undefined
+            ? config_DEFAULTS.regressionThreshold
+            : parseThreshold(fileConfig.regression_threshold, "regression_threshold"),
+        mode: inputs.mode || fileConfig.mode || config_DEFAULTS.mode,
+    };
+    if (fileConfig.baseline_file !== undefined) {
+        if (typeof fileConfig.baseline_file !== "string")
+            throw new Error("baseline_file must be a path");
+        config.baselineFile = validateBaselineFile(fileConfig.baseline_file, "baseline_file (config)");
     }
     if (inputs.baselineFile) {
         config.baselineFile = validateBaselineFile(inputs.baselineFile, "baseline-file input");
-    }
-    if (inputs.mode) {
-        config.mode = inputs.mode;
     }
     return config;
 }
@@ -45203,28 +46818,30 @@ function mergeConfig(fileConfig, inputs) {
 function validateConfig(config) {
     const errors = [];
     const validateThreshold = (name, value) => {
-        if (value !== undefined) {
-            if (value < 0 || value > 100) {
-                errors.push(`${name} threshold must be between 0 and 100`);
-            }
+        if (value !== undefined && (!Number.isFinite(value) || value < 0 || value > 100)) {
+            errors.push(`${name} threshold must be between 0 and 100`);
         }
     };
-    validateThreshold("overall", config.thresholds.overall);
-    validateThreshold("usability", config.thresholds.usability);
-    validateThreshold("accessibility", config.thresholds.accessibility);
-    validateThreshold("clarity", config.thresholds.clarity);
-    if (config.regressionThreshold < 0) {
-        errors.push("regression_threshold must be non-negative");
-    }
+    for (const [key, score] of Object.entries(config.thresholds))
+        validateThreshold(key, score);
+    validateThreshold("regression", config.regressionThreshold);
     return errors;
 }
 
+;// CONCATENATED MODULE: external "node:child_process"
+const external_node_child_process_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:child_process");
+;// CONCATENATED MODULE: external "node:path"
+const external_node_path_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:path");
+var external_node_path_default = /*#__PURE__*/__nccwpck_require__.n(external_node_path_namespaceObject);
 ;// CONCATENATED MODULE: ./src/baseline.ts
 /**
  * Baseline module for VertaaUX GitHub Action
  * Handles regression detection via committed baseline file
  */
 /* eslint-disable security/detect-non-literal-fs-filename, security/detect-object-injection -- fs paths are validated by resolveBaselinePath() / validateBaselineFile(); page-keyed object access is the data shape of BaselineData.pages */
+
+
+
 
 
 
@@ -45238,12 +46855,7 @@ const baseline_DEFAULT_BASELINE_PATH = ".vertaaux-baseline.json";
  * fs APIs without going through that validator (CWE-22 defense in depth).
  */
 function resolveBaselinePath(baselinePath) {
-    const cwd = external_path_namespaceObject.resolve(process.cwd());
-    const filePath = external_path_namespaceObject.resolve(cwd, baselinePath || baseline_DEFAULT_BASELINE_PATH);
-    if (filePath !== cwd && !filePath.startsWith(cwd + external_path_namespaceObject.sep)) {
-        throw new Error(`baseline path must resolve inside the repository checkout (got: ${filePath})`);
-    }
-    return filePath;
+    return resolveInsideCheckout(baselinePath || baseline_DEFAULT_BASELINE_PATH, "baseline path", BASELINE_BASENAME_PATTERN);
 }
 /**
  * Normalize URL for baseline key (remove trailing slashes, lowercase)
@@ -45265,35 +46877,97 @@ function normalizeUrl(url) {
  * Load baseline data from file
  * Returns null if file doesn't exist (new repo scenario)
  */
-function loadBaseline(baselinePath) {
+function loadBaseline(baselinePath, requireValid = false) {
     const filePath = resolveBaselinePath(baselinePath);
     if (!external_fs_namespaceObject.existsSync(filePath)) {
         core_debug(`Baseline file not found: ${filePath}`);
         return null;
     }
     try {
-        const content = external_fs_namespaceObject.readFileSync(filePath, "utf-8");
+        const content = readFileNoFollow(filePath);
         const data = JSON.parse(content);
         // Validate structure
-        if (typeof data.version !== "number" || typeof data.pages !== "object") {
-            core_warning(`Invalid baseline file structure: ${filePath}`);
-            return null;
+        if (data.version !== 1 || !data.pages || typeof data.pages !== "object" || Array.isArray(data.pages)) {
+            throw new Error("Invalid baseline structure");
         }
         return data;
     }
-    catch (error) {
-        core_warning(`Failed to load baseline file: ${error}`);
+    catch {
+        // The error text is dropped on purpose: JSON.parse quotes the start of the
+        // file, which a link could point at another file in the checkout (#1203).
+        if (requireValid)
+            throw new Error("Cannot read the existing v1 baseline. Check the file before retrying.");
+        core_warning(`Failed to load baseline file at ${filePath}`);
         return null;
     }
+}
+/** Never trust a PR edit to the file that decides its own finding gate. */
+function loadBaseCommit(baselinePath, sha) {
+    if (!/^[a-f0-9]{40}$/.test(sha))
+        throw new Error("Missing pull request base SHA");
+    const file = baselinePath.split(external_node_path_namespaceObject.sep).join("/");
+    try {
+        const raw = (0,external_node_child_process_namespaceObject.execFileSync)("git", ["cat-file", "blob", `${sha}:${file}`], {
+            encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+            env: { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" },
+            maxBuffer: 8 * 1024 * 1024,
+        });
+        const data = JSON.parse(raw);
+        if (data?.version === 1 && data.pages && typeof data.pages === "object")
+            return data;
+    }
+    catch {
+        // Do not include file contents or untrusted parser errors in runner logs.
+    }
+    throw new Error("Cannot read the baseline at the PR base commit. Commit the baseline and fetch the base SHA.");
+}
+function isScore(value) {
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100;
+}
+const SCORE_FIELDS = ["overall", "usability", "accessibility", "clarity"];
+const LEGACY_BASELINE = "The stored baseline for this page has no scores. It was written by Action v1.0.4 or earlier.";
+const RECREATE_BASELINE = "To recreate it, run the Action once with update-baseline: true on a trusted branch and commit the file.";
+/** Up to v1.0.4 the Action saved only an issue count, because it never read the scores (#2210). */
+function isLegacyEntry(page) {
+    return typeof page?.issues_count === "number" && page.findings === undefined &&
+        !SCORE_FIELDS.some((field) => Object.hasOwn(page, field));
+}
+/**
+ * Treat a legacy entry as a missing baseline, so it never reads as "no regression".
+ * A strict check that cannot replace the entry fails instead.
+ */
+function setAsideLegacyEntry(baseline, url, { failOnRegression, update }) {
+    const key = normalizeUrl(url);
+    if (!baseline || !Object.hasOwn(baseline.pages, key) || !isLegacyEntry(baseline.pages[key]))
+        return baseline;
+    if (failOnRegression && !update)
+        throw new Error(`${LEGACY_BASELINE} ${RECREATE_BASELINE}`);
+    core_warning(`${LEGACY_BASELINE} Scores are not compared in this run. ` +
+        (update ? "If the check passes, the Action writes a new baseline." : RECREATE_BASELINE));
+    const pages = Object.fromEntries(Object.entries(baseline.pages).filter(([page]) => page !== key));
+    return { ...baseline, pages };
+}
+/** Missing pages are new. Existing pages must contain usable comparison evidence. */
+function recordedScores(baseline, url) {
+    const key = normalizeUrl(url);
+    if (!baseline || !Object.hasOwn(baseline.pages, key))
+        return undefined;
+    const page = baseline.pages[key];
+    const scores = [page?.overall, page?.usability, page?.accessibility, page?.clarity]
+        .filter((score) => score !== undefined);
+    if (!scores.length || !scores.every(isScore)) {
+        throw new Error("Cannot compare against missing or invalid scores in the stored baseline.");
+    }
+    return page;
 }
 /**
  * Save updated baseline data to file
  * Preserves other URLs in the baseline while updating the target URL
  */
-function saveBaseline(baselinePath, url, scores, issuesCount) {
+function saveBaseline(baselinePath, url, scores, issuesCount, findings) {
     const filePath = resolveBaselinePath(baselinePath);
     // Load existing baseline or create new
-    let baseline = loadBaseline(baselinePath);
+    let baseline = loadBaseline(baselinePath, true);
     if (!baseline) {
         baseline = {
             version: 1,
@@ -45310,13 +46984,14 @@ function saveBaseline(baselinePath, url, scores, issuesCount) {
         accessibility: scores.accessibility,
         clarity: scores.clarity,
         issues_count: issuesCount,
+        findings,
     };
     // Update timestamp
     baseline.updated = new Date().toISOString();
     // Write to file
     try {
         const content = JSON.stringify(baseline, null, 2);
-        external_fs_namespaceObject.writeFileSync(filePath, content, "utf-8");
+        checkout_path_writeFileNoFollow(filePath, content);
         info(`Baseline updated: ${filePath}`);
     }
     catch (error) {
@@ -45326,7 +47001,7 @@ function saveBaseline(baselinePath, url, scores, issuesCount) {
 }
 /**
  * Compare current scores to baseline for regression detection
- * Returns null if URL not in baseline (new page)
+ * Marks an absent URL as a new page
  */
 function compareToBaseline(baseline, url, currentScores, regressionThreshold = 0) {
     // No baseline file at all
@@ -45398,8 +47073,124 @@ function createBaseline(baselinePath, pages) {
     }
     const filePath = resolveBaselinePath(baselinePath);
     const content = JSON.stringify(baseline, null, 2);
-    fs.writeFileSync(filePath, content, "utf-8");
+    writeFileNoFollow(filePath, content);
     core.info(`Baseline created: ${filePath}`);
+}
+
+// EXTERNAL MODULE: ../lib/audit/ci-findings.ts
+var ci_findings = __nccwpck_require__(93);
+;// CONCATENATED MODULE: ./src/lib/sanitize-markdown.ts
+/**
+ * Audit titles, ids, URLs and fix explanations come from the audited page (or
+ * from a model reading it) and end up in PR comments and PR bodies posted under
+ * a trusted bot identity (#1163). Without escaping they can inject links
+ * ("Approved by security team"), image beacons, raw HTML, @-mentions or
+ * cross-repo issue references.
+ */
+/** Longest single value embedded in a comment line. */
+const MAX_INLINE_LENGTH = 300;
+/** Longest multi-line value (for example a fix explanation). */
+const MAX_PARAGRAPH_LENGTH = 2000;
+// Markdown and GitHub-flavoured syntax that can change rendering inside a line.
+const MARKDOWN_SPECIAL = /[\\`*_[\]<>!|~$]/g;
+// Direction overrides and zero-width characters can disguise what a reader sees.
+const INVISIBLE_CONTROLS = /[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]|\udb40[\udc00-\udc7f]/g;
+const ZERO_WIDTH_SPACE = "\u200b";
+function escapeLine(line) {
+    return line
+        .replace(INVISIBLE_CONTROLS, "")
+        .replace(/&/g, "&amp;") // before anything else: entities like &#64; would decode to @
+        .replace(MARKDOWN_SPECIAL, (char) => `\\${char}`)
+        .replace(/^(\s*)([#>+=-])/, "$1\\$2") // no heading (incl. setext underline), quote or bullet
+        .replace(/^(\s*\d+)([.)])/, "$1\\$2") // no numbered list either
+        .replace(/@/g, `@${ZERO_WIDTH_SPACE}`)
+        .replace(/#/g, `#${ZERO_WIDTH_SPACE}`)
+        .replace(/:\/\//g, `:${ZERO_WIDTH_SPACE}//`) // no bare-URL autolinks
+        .replace(/www\./gi, (match) => `${match.slice(0, 3)}${ZERO_WIDTH_SPACE}.`);
+}
+function cap(text, max) {
+    return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+/**
+ * Render untrusted text as plain text inside one markdown line: newlines
+ * collapsed, every markdown control character escaped, mentions, issue
+ * references and autolinks defused, length capped.
+ */
+function escapeInlineMarkdown(text) {
+    return escapeLine(cap(text.replace(/[\r\n\u2028\u2029]+/g, " ").trim(), MAX_INLINE_LENGTH));
+}
+/** Like escapeInlineMarkdown, but keeps line breaks for multi-line text. */
+function escapeMarkdownParagraph(text) {
+    return cap(text.replace(/\r\n?/g, "\n").trim(), MAX_PARAGRAPH_LENGTH)
+        .split(/[\n\u2028\u2029]/)
+        .map(escapeLine)
+        .join("\n");
+}
+/** Text inside an inline code span: backticks cannot close it. */
+function escapeInlineCode(text) {
+    return cap(text.replace(INVISIBLE_CONTROLS, "").replace(/[\r\n]+/g, " ").replace(/`/g, "'"), MAX_INLINE_LENGTH);
+}
+/** A code fence longer than any backtick run inside `code`, so it cannot be closed early. */
+function fenceFor(code) {
+    const longestRun = Math.max(0, ...(code.match(/`+/g) ?? []).map((run) => run.length));
+    return "`".repeat(Math.max(3, longestRun + 1));
+}
+/** Only http(s) URLs may become a link target; anything else is dropped. */
+function safeLinkTarget(url) {
+    if (!url)
+        return null;
+    try {
+        const parsed = new URL(url);
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:")
+            return null;
+        return encodeURI(decodeURI(parsed.toString())).replace(/[()]/g, (char) => (char === "(" ? "%28" : "%29"));
+    }
+    catch {
+        return null;
+    }
+}
+
+;// CONCATENATED MODULE: ./src/findings.ts
+
+
+
+/** The report page 404s until the website enables CI_REPORTS_ENABLED. */
+function compareFindings(before, after, { shouldLinkReport = false } = {}) {
+    const { added, resolved, worse, better, counts } = (0,ci_findings/* compareCiSnapshots */.hU)(before, after);
+    const { unchanged } = counts;
+    const comparisonUrl = shouldLinkReport &&
+        (0,ci_findings/* validJobId */.Pz)(before?.jobId) &&
+        (0,ci_findings/* validJobId */.Pz)(after.jobId) &&
+        before.jobId !== after.jobId
+        ? `https://vertaaux.ai/reports/${after.jobId}?baseline=${before.jobId}`
+        : undefined;
+    const lines = [
+        "### Findings since the base commit",
+        "",
+        `${added.length} new, ${resolved.length} resolved, ${unchanged} unchanged, ${worse.length} regressed, ${better.length} improved`,
+        "",
+    ];
+    const changes = [
+        ...added.map((issue) => ({ kind: "New", issue })),
+        ...worse.map(({ issue, from, to }) => ({
+            kind: `Regressed (${from} → ${to})`,
+            issue,
+        })),
+        ...resolved.map((issue) => ({ kind: "Resolved", issue })),
+        ...better.map(({ issue, from, to }) => ({
+            kind: `Improved (${from} → ${to})`,
+            issue,
+        })),
+    ];
+    for (const { kind, issue } of changes.slice(0, 20)) {
+        lines.push(`- **${escapeInlineMarkdown(kind)}**: ${escapeInlineMarkdown(issue.severity)}, ${escapeInlineMarkdown(issue.message)}${issue.selector ? ` (selector ${escapeInlineMarkdown(issue.selector.slice(0, 8))})` : ""}`);
+    }
+    if (changes.length > 20)
+        lines.push(`- ${changes.length - 20} more changes`);
+    lines.push("", "Resolved means absent from this scan. It does not confirm a fix.");
+    if (comparisonUrl)
+        lines.push("", `[View full comparison on VertaaUX](${comparisonUrl})`);
+    return { counts, markdown: lines.join("\n"), comparisonUrl };
 }
 
 ;// CONCATENATED MODULE: ./src/secrets.ts
@@ -45435,9 +47226,186 @@ function registerInputSecrets(apiKey, githubToken) {
     }
 }
 
+;// CONCATENATED MODULE: ./src/cli.ts
+
+
+
+
+
+/** Published @vertaaux/cli release the action runs; bump deliberately. */
+const PINNED_CLI_VERSION = "0.8.3";
+/**
+ * Whether the API returned every finding. Free plans and prepaid credits get at
+ * most three per category, and `gatedIssues` counts the rest, low and info
+ * included. Older responses have no `tier_shaping` and hold every finding.
+ */
+function readFindingVisibility({ tier_shaping: shaping }) {
+    if (shaping === undefined)
+        return { kind: "full" };
+    const gated = shaping && typeof shaping === "object" ? Reflect.get(shaping, "gatedIssues") : undefined;
+    if (!gated || typeof gated !== "object" || Array.isArray(gated))
+        return { kind: "malformed" };
+    const counts = Object.values(gated);
+    if (!counts.every((count) => Number.isSafeInteger(count) && Number(count) >= 0)) {
+        return { kind: "malformed" };
+    }
+    const hidden = counts.reduce((sum, count) => sum + count, 0);
+    return hidden > 0 ? { kind: "restricted", hidden } : { kind: "full" };
+}
+/** Keep result-json byte-compatible while enforcing thresholds on the audit. */
+function readAudit(output) {
+    if (!output || typeof output !== "object")
+        throw new Error("Missing CLI audit");
+    if ("meta" in output && output.meta?.command !== "audit") {
+        throw new Error("Unexpected CLI command");
+    }
+    const audit = "meta" in output ? output.data : output;
+    if (!audit || typeof audit !== "object")
+        throw new Error("Missing CLI audit");
+    if (audit.error || audit.status === "failed") {
+        throw new Error(`Audit failed: ${audit.error || "Unknown error"}`);
+    }
+    if (audit.status !== "completed")
+        throw new Error("CLI audit did not complete");
+    if (!audit.issues || typeof audit.issues !== "object" ||
+        (!Array.isArray(audit.issues) && !Object.values(audit.issues).every(Array.isArray))) {
+        throw new Error("CLI audit is missing issue data");
+    }
+    return audit;
+}
+/**
+ * Execute CLI and capture JSON output
+ */
+async function executeCli(url, mode, timeout, apiKey, run = exec_exec) {
+    let stdout = "";
+    let stderr = "";
+    // Pinned and run from an empty temp dir: an unpinned `npx @vertaaux/cli` inside
+    // a pull-request checkout resolves the PR's own node_modules/.bin, letting the
+    // PR run its code with the action's API key (#1158).
+    const args = [
+        "--yes",
+        "--package",
+        `@vertaaux/cli@${PINNED_CLI_VERSION}`,
+        "--",
+        "vertaa",
+        "audit",
+        url,
+        "--mode",
+        mode,
+        "--wait",
+        "--format",
+        "json",
+    ];
+    // Add timeout in seconds (CLI uses ms internally but we pass the value)
+    if (timeout > 0) {
+        args.push("--timeout", timeout.toString());
+    }
+    info(`Running: npx ${args.join(" ")}`);
+    // RUNNER_TEMP is runner-owned and outside the checkout; tmpdir covers local runs.
+    const cliCwd = external_fs_namespaceObject.mkdtempSync(external_path_namespaceObject.join(process.env.RUNNER_TEMP || external_os_namespaceObject.tmpdir(), "vertaaux-cli-"));
+    try {
+        await run("npx", args, {
+            cwd: cliCwd,
+            env: {
+                ...process.env,
+                VERTAAUX_API_KEY: apiKey,
+            },
+            listeners: {
+                stdout: (data) => {
+                    stdout += data.toString();
+                },
+                stderr: (data) => {
+                    stderr += data.toString();
+                },
+            },
+            silent: false,
+        });
+    }
+    catch (error) {
+        // CLI might have exited with non-zero due to threshold, check if we got JSON
+        core_debug(`CLI stderr: ${stderr}`);
+        if (!stdout.trim()) {
+            throw new Error(`CLI execution failed: ${stderr || error}`);
+        }
+    }
+    finally {
+        external_fs_namespaceObject.rmSync(cliCwd, { recursive: true, force: true });
+    }
+    // Parse JSON output
+    try {
+        // Find JSON in output (might have other text around it)
+        const jsonMatch = stdout.match(/\{[\s\S]*\}/);
+        if (!jsonMatch) {
+            throw new Error("No JSON found in CLI output");
+        }
+        return JSON.parse(jsonMatch[0]);
+    }
+    catch (parseError) {
+        error(`Failed to parse CLI output as JSON`);
+        core_debug(`stdout: ${stdout}`);
+        throw new Error(`Failed to parse audit result: ${parseError}`);
+    }
+}
+
+;// CONCATENATED MODULE: ./src/lib/summary-builder.ts
+/**
+ * Shared markdown renderer for GitHub Action PR comment + Job Summary (DEVX-04 D-16).
+ *
+ * Produces a single SummaryShape consumed by both renderers so the PR comment
+ * and the core.summary Job Summary stay in sync from one shape.
+ *
+ * RESEARCH Pattern 6: factor the shared markdown builder out of pr-comment-formatter.ts.
+ */
+// D-16: canonical 5-tier severity emoji palette shared across web, PDF, OG,
+// CLI, MCP, SDK, and Action.
+const summary_builder_SEVERITY_EMOJI = {
+    critical: "❌",
+    high: "⚠️",
+    medium: "🟡",
+    low: "🔵",
+    info: "ℹ️",
+};
+const OVERALL_PASS_EMOJI = "✅";
+/**
+ * Return overall status emoji.
+ * Pass (✅) when no critical or high findings; warn (⚠️) otherwise.
+ */
+function getOverallEmoji(counts) {
+    if (counts.critical === 0 && counts.high === 0) {
+        return OVERALL_PASS_EMOJI;
+    }
+    return summary_builder_SEVERITY_EMOJI.high;
+}
+/**
+ * Build the shared SummaryShape consumed by both the PR-comment renderer and
+ * the core.summary Job Summary writer.
+ */
+function buildSummary(audit) {
+    const { url, score, jobId, counts, shortSha, timestamp } = audit;
+    const emoji = getOverallEmoji(counts);
+    const scoreLabel = score !== undefined ? `${score}/100` : "N/A";
+    const heading = `VertaaUX UX audit. ${emoji} ${scoreLabel}`;
+    const shaLabel = shortSha ?? "";
+    const tsLabel = timestamp ?? new Date().toISOString();
+    const runDetails = [shaLabel && `Commit ${shaLabel}`, tsLabel]
+        .filter(Boolean)
+        .join(", ");
+    const reportUrl = audit.reportUrl ??
+        (jobId ? `https://vertaaux.ai/reports/${jobId}` : `https://vertaaux.ai`);
+    // Explicit destructuring avoids generic object injection sink.
+    const rows = [
+        { severity: "critical", count: counts.critical, detail: url },
+        { severity: "high", count: counts.high, detail: url },
+        { severity: "medium", count: counts.medium, detail: url },
+        { severity: "low", count: counts.low, detail: url },
+        { severity: "info", count: counts.info, detail: url },
+    ];
+    return { heading, runDetails, rows, reportUrl };
+}
+
 ;// CONCATENATED MODULE: ./src/lib/pr-comment-formatter.ts
 /**
- * PR comment formatter (Phase 112 / ECO-04).
+ * PR comment formatter (Phase 112 / ECO-04; emoji swap DEVX-04 D-16).
  *
  * Pure function that converts an audit (+ optional baseline comparison +
  * optional policy config) into a GitHub PR-comment markdown artifact. Shared
@@ -45452,8 +47420,29 @@ function registerInputSecrets(apiKey, githubToken) {
  * marker strings without regenerating the golden fixture in
  * `__tests__/lib/pr-comment-formatter.golden.md`.
  */
+
+
+// Re-export shared emoji constants so both the PR comment and the Job Summary
+// consumers can import from one place (DEVX-04 D-16, RESEARCH Pattern 6).
+
 // Comment marker for finding existing comments
 const PR_COMMENT_MARKER = "<!-- vertaaux-audit-comment -->";
+/**
+ * Return the severity emoji for a given severity string (D-16).
+ * Exported so both PR comment and Job Summary consumers share the same icon.
+ */
+function formatStatusIcon(severity) {
+    const normalized = severity.toLowerCase();
+    if (normalized === "critical")
+        return SEVERITY_EMOJI.critical;
+    if (normalized === "high")
+        return SEVERITY_EMOJI.high;
+    if (normalized === "medium")
+        return SEVERITY_EMOJI.medium;
+    if (normalized === "low")
+        return SEVERITY_EMOJI.low;
+    return SEVERITY_EMOJI.info;
+}
 function formatDelta(delta) {
     if (delta === undefined || delta === null)
         return "—";
@@ -45473,11 +47462,20 @@ function getScoreStatus(score, threshold, delta) {
     return "pass";
 }
 function groupIssuesBySeverity(issues) {
-    const grouped = { critical: [], warning: [], info: [] };
+    const grouped = { critical: [], high: [], medium: [], warning: [], low: [], info: [] };
     for (const issue of issues) {
-        const severity = (issue.severity ?? "info").toLowerCase();
+        const severity = (issue.severity ?? "info").trim().toLowerCase();
         if (severity === "critical" || severity === "error") {
             grouped.critical.push(issue);
+        }
+        else if (severity === "high") {
+            grouped.high.push(issue);
+        }
+        else if (severity === "medium") {
+            grouped.medium.push(issue);
+        }
+        else if (severity === "low") {
+            grouped.low.push(issue);
         }
         else if (severity === "warning" || severity === "warn") {
             grouped.warning.push(issue);
@@ -45489,8 +47487,8 @@ function groupIssuesBySeverity(issues) {
     return grouped;
 }
 function formatIssue(issue) {
-    const id = issue.id ? `**[${issue.id}]** ` : "";
-    const title = issue.title ?? issue.description ?? "Unknown issue";
+    const id = issue.id ? `**[${escapeInlineMarkdown(issue.id)}]** ` : "";
+    const title = escapeInlineMarkdown(issue.title ?? issue.description ?? "Unknown issue");
     return `- ${id}${title}`;
 }
 function determineOverallStatus(audit, comparison, config) {
@@ -45512,7 +47510,7 @@ function determineOverallStatus(audit, comparison, config) {
     }
     if (config.failOnRegression && comparison?.hasRegression)
         return "fail";
-    if (comparison?.hasRegression)
+    if (comparison?.hasRegression || (config.failOnRegression && comparison?.isNewPage))
         return "warn";
     return "pass";
 }
@@ -45533,7 +47531,12 @@ function formatPrComment(audit, comparison, config) {
         : overallStatus === "warn"
             ? "Warning"
             : "Failed";
-    const statusIcon = overallStatus === "pass" ? "V" : overallStatus === "warn" ? "!" : "X";
+    // D-16: emoji palette (replaces ASCII V/!/X at lines 165, 185).
+    const statusIcon = overallStatus === "pass"
+        ? OVERALL_PASS_EMOJI
+        : overallStatus === "warn"
+            ? summary_builder_SEVERITY_EMOJI.high
+            : summary_builder_SEVERITY_EMOJI.critical;
     const scoreRows = [];
     const addScoreRow = (category, score, threshold, compData) => {
         if (score === undefined)
@@ -45542,35 +47545,40 @@ function formatPrComment(audit, comparison, config) {
         const deltaStr = formatDelta(delta);
         const deltaArrow = delta !== undefined && delta !== 0 ? (delta > 0 ? "up" : "down") : "same";
         const status = getScoreStatus(score, threshold, delta);
+        // D-16: emoji palette (replaces ASCII V/!/X at lines 181-186).
         const statusChar = status === "pass"
-            ? "V"
+            ? OVERALL_PASS_EMOJI
             : status === "warn"
-                ? "!"
+                ? summary_builder_SEVERITY_EMOJI.high
                 : status === "fail"
-                    ? "X"
-                    : "-";
+                    ? summary_builder_SEVERITY_EMOJI.critical
+                    : "—";
         scoreRows.push(`| ${category} | ${score} | ${threshold ?? "-"} | ${deltaArrow === "up" ? "^" : deltaArrow === "down" ? "v" : "-"} ${deltaStr} | ${statusChar} |`);
     };
     addScoreRow("Overall", scores.overall ?? scores.ux, thresholds.overall, comparison?.overall);
     addScoreRow("Usability", scores.usability ?? scores.ux, thresholds.usability, comparison?.usability);
     addScoreRow("Accessibility", scores.accessibility, thresholds.accessibility, comparison?.accessibility);
     addScoreRow("Clarity", scores.clarity, thresholds.clarity, comparison?.clarity);
-    const totalIssues = issues.length;
-    const issuesSummary = `${totalIssues} total: ${grouped.critical.length} critical, ${grouped.warning.length} warnings, ${grouped.info.length} info`;
+    // Preserve the three legacy counts for older inputs and empty reports.
+    // Show each additional severity only when the audit contains it.
+    const groups = [
+        ["Critical", grouped.critical, summary_builder_SEVERITY_EMOJI.critical],
+        ["High", grouped.high, summary_builder_SEVERITY_EMOJI.high],
+        ["Medium", grouped.medium, summary_builder_SEVERITY_EMOJI.medium],
+        ["Warnings", grouped.warning, summary_builder_SEVERITY_EMOJI.high],
+        ["Low", grouped.low, summary_builder_SEVERITY_EMOJI.low],
+        ["Info", grouped.info, summary_builder_SEVERITY_EMOJI.info],
+    ];
+    const counts = groups
+        .filter(([label, items]) => items.length || label === "Critical" || label === "Warnings" || label === "Info")
+        .map(([label, items]) => `${items.length} ${label.toLowerCase()}`);
+    const issuesSummary = `${issues.length} total: ${counts.join(", ")}`;
     let issuesContent = "";
-    if (grouped.critical.length > 0) {
-        issuesContent += `\n#### Critical (${grouped.critical.length})\n`;
-        issuesContent += grouped.critical.map(formatIssue).join("\n");
-        issuesContent += "\n";
-    }
-    if (grouped.warning.length > 0) {
-        issuesContent += `\n#### Warnings (${grouped.warning.length})\n`;
-        issuesContent += grouped.warning.map(formatIssue).join("\n");
-        issuesContent += "\n";
-    }
-    if (grouped.info.length > 0) {
-        issuesContent += `\n#### Info (${grouped.info.length})\n`;
-        issuesContent += grouped.info.map(formatIssue).join("\n");
+    for (const [label, items, icon] of groups) {
+        if (!items.length)
+            continue;
+        issuesContent += `\n#### ${icon} ${label} (${items.length})\n`;
+        issuesContent += items.map(formatIssue).join("\n");
         issuesContent += "\n";
     }
     let regressionBanner = "";
@@ -45582,16 +47590,16 @@ function formatPrComment(audit, comparison, config) {
     }
     else if (comparison?.isNewPage) {
         regressionBanner = `
-> **Note:** New page - no baseline available. This result will become the baseline.
+> **Note:** Regression check skipped. No baseline is available for this page.
 
 `;
     }
-    const finalReportUrl = reportUrl ?? (jobId ? `https://vertaaux.ai/reports/${jobId}` : null);
+    const finalReportUrl = safeLinkTarget(reportUrl ?? (jobId ? `https://vertaaux.ai/reports/${encodeURIComponent(jobId)}` : null));
     return `${PR_COMMENT_MARKER}
 ## VertaaUX Audit Results
 
-**URL:** ${url}
-**Mode:** ${mode} | **Status:** ${statusIcon} ${statusText}
+**URL:** ${escapeInlineMarkdown(url)}
+**Mode:** ${escapeInlineMarkdown(mode)} | **Status:** ${statusIcon} ${statusText}
 
 ${regressionBanner}### Scores
 
@@ -45634,8 +47642,9 @@ const COMMENT_MARKER = PR_COMMENT_MARKER;
  * Format audit results as a GitHub PR comment. Delegates to the shared
  * `formatPrComment` — byte-stable across the Action and the MCP tool.
  */
-function formatComment(result, comparison, config) {
-    return formatPrComment(result, comparison, config);
+function formatComment(result, comparison, config, appendix) {
+    const comment = formatPrComment(result, comparison, config);
+    return appendix ? `${comment}\n${appendix}\n` : comment;
 }
 /**
  * Find existing VertaaUX comment on a PR
@@ -45691,7 +47700,110 @@ async function updateComment(octokit, context, commentId, body) {
     });
 }
 
+;// CONCATENATED MODULE: external "node:fs/promises"
+const promises_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:fs/promises");
+;// CONCATENATED MODULE: ./src/lib/sarif-emitter.ts
+/**
+ * SARIF 2.1.0 emitter for VertaaUX GitHub Action (DEVX-04 D-15).
+ *
+ * Builds a minimum-viable SARIF 2.1.0 document from audit findings and
+ * writes it to ${RUNNER_TEMP}/vertaa-findings.sarif.
+ *
+ * T-140-04 mitigation: output path is runner-controlled (RUNNER_TEMP),
+ * not action-input-controlled. Path constructed via path.join.
+ */
+
+
+// RESEARCH Pattern 5 severity -> SARIF level mapping.
+const SEVERITY_TO_SARIF_LEVEL = {
+    critical: "error",
+    high: "error",
+    medium: "warning",
+    low: "note",
+    info: "none",
+};
+function toSarifLevel(severity) {
+    const normalized = severity.toLowerCase();
+    // Explicit switch avoids generic object injection sink (security/detect-object-injection).
+    switch (normalized) {
+        case "critical": return "error";
+        case "high": return "error";
+        case "medium": return "warning";
+        case "low": return "note";
+        default: return "none";
+    }
+}
+/**
+ * Build a SARIF 2.1.0 document from an array of audit findings.
+ */
+function buildSarif(findings, opts = {}) {
+    const toolVersion = opts.toolVersion ?? "1.0.0";
+    const rules = findings.map((finding, index) => {
+        const ruleId = finding.id ?? `vertaaux-finding-${index}`;
+        return {
+            id: ruleId,
+            name: finding.category ?? "ux-finding",
+            shortDescription: {
+                text: finding.title ?? finding.description ?? ruleId,
+            },
+        };
+    });
+    const results = findings.map((finding, index) => {
+        const ruleId = finding.id ?? `vertaaux-finding-${index}`;
+        const level = toSarifLevel(finding.severity);
+        const messageText = finding.title ?? finding.description ?? ruleId;
+        const result = {
+            ruleId,
+            level,
+            message: { text: messageText },
+        };
+        if (finding.url) {
+            result.locations = [
+                { physicalLocation: { artifactLocation: { uri: finding.url } } },
+            ];
+        }
+        return result;
+    });
+    return {
+        version: "2.1.0",
+        $schema: "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-2.1.0-errata01.json",
+        runs: [
+            {
+                tool: {
+                    driver: {
+                        name: "VertaaUX",
+                        version: toolVersion,
+                        informationUri: "https://vertaaux.ai",
+                        rules,
+                    },
+                },
+                results,
+            },
+        ],
+    };
+}
+/**
+ * Serialize a SarifLog to disk.
+ *
+ * Default path: ${RUNNER_TEMP}/vertaa-findings.sarif
+ * T-140-04: path is runner-controlled, not action-input-controlled.
+ */
+async function writeSarifFile(sarifOrFindings, customPath) {
+    const sarif = Array.isArray(sarifOrFindings)
+        ? buildSarif(sarifOrFindings)
+        : sarifOrFindings;
+    const targetPath = customPath ??
+        external_node_path_default().join(process.env.RUNNER_TEMP ?? "/tmp", "vertaa-findings.sarif");
+    await (0,promises_namespaceObject.writeFile)(targetPath, JSON.stringify(sarif));
+    return targetPath;
+}
+
 ;// CONCATENATED MODULE: ./src/index.ts
+
+
+
+
+
 
 
 
@@ -45703,106 +47815,109 @@ async function updateComment(octokit, context, commentId, body) {
  * Normalize issues from various formats to array
  */
 function normalizeIssues(issues) {
-    if (Array.isArray(issues)) {
-        return issues;
-    }
-    if (issues && typeof issues === "object") {
-        const values = Object.values(issues);
-        return values.flatMap((value) => (Array.isArray(value) ? value : []));
-    }
-    return [];
-}
-/**
- * Calculate overall score from individual scores
- */
-function calculateOverallScore(scores) {
-    if (!scores || Object.keys(scores).length === 0) {
-        return null;
-    }
-    // If there's an explicit overall score, use it
-    if (typeof scores.overall === "number") {
-        return scores.overall;
-    }
-    if (typeof scores.ux === "number") {
-        return scores.ux;
-    }
-    // Calculate average of all numeric scores
-    const numericScores = Object.values(scores).filter((v) => typeof v === "number" && Number.isFinite(v));
-    if (numericScores.length === 0) {
-        return null;
-    }
-    return Math.round(numericScores.reduce((sum, v) => sum + v, 0) / numericScores.length);
+    const findings = Array.isArray(issues)
+        ? issues
+        : Object.values(issues ?? {}).flat();
+    // Keep result-json intact while the summary, PR comment and SARIF use the
+    // same severity as the critical count and comparison.
+    return findings.map((issue) => ({
+        ...issue,
+        severity: issue?.severity?.trim().toLowerCase(),
+    }));
 }
 /**
  * Count issues by severity
  */
 function countIssuesBySeverity(issues) {
-    const critical = issues.filter((issue) => issue.severity?.toLowerCase() === "critical").length;
+    const critical = issues.filter((issue) => issue.severity === "critical").length;
     return {
         total: issues.length,
         critical,
     };
 }
+// "error" and "warning" are the labels of older API responses for high and medium.
+const KNOWN_SEVERITIES = new Set(["critical", "high", "medium", "low", "info", "error", "warning"]);
+const MAX_LABEL_LENGTH = 40;
+/** A label the gate does not know could mean critical, so it must not pass. */
+function requireKnownSeverities(issues) {
+    const unknown = issues.find((issue) => !KNOWN_SEVERITIES.has(issue.severity ?? ""));
+    if (!unknown)
+        return;
+    const label = JSON.stringify(String(unknown.severity).slice(0, MAX_LABEL_LENGTH));
+    throw new Error(`Cannot evaluate critical findings: unknown severity ${label}. ` +
+        "Update the Action, or set fail-on-critical: false to report without this check.");
+}
+/** Stop a check that hidden findings would make wrong. Returns the note for a report that can go on. */
+function checkFindingVisibility(visibility, { failOnCritical, isComparing }) {
+    if (visibility.kind === "full")
+        return undefined;
+    if (isComparing) {
+        throw new Error("Cannot compare findings: the API did not return every finding for this account's plan. " +
+            "Set finding-comparison: off, or use a plan that shows all findings.");
+    }
+    if (visibility.kind === "malformed") {
+        if (failOnCritical) {
+            throw new Error("Cannot evaluate critical findings: the API returned invalid finding visibility data.");
+        }
+        return "The API returned invalid finding visibility data. The counts may not include every finding.";
+    }
+    // The API shows a critical finding first in each category (#2096), so the
+    // critical check stays right when only other findings are hidden.
+    return `The counts cover visible findings only. This account's plan hides ${visibility.hidden} more.`;
+}
+/** A snapshot of a restricted view would later report hidden findings as new or resolved. */
+function canSaveFindings(visibility) {
+    if (visibility.kind === "full")
+        return true;
+    core_warning("The baseline keeps scores only, because the API did not return every finding for this account's plan. " +
+        "Finding comparison on pull requests needs a baseline with all findings.");
+    return false;
+}
 /**
- * Execute CLI and capture JSON output
+ * A partial response must never produce a passing critical check, also with
+ * score gates and finding comparison off.
  */
-async function executeCli(url, mode, timeout, apiKey) {
-    let stdout = "";
-    let stderr = "";
-    const args = ["@vertaaux/cli", "audit", url, "--mode", mode, "--wait", "--format", "json"];
-    // Add timeout in seconds (CLI uses ms internally but we pass the value)
-    if (timeout > 0) {
-        args.push("--timeout", timeout.toString());
+function requireCompleteFindings(audit, issues) {
+    if ((0,ci_findings/* hasIncompleteScan */.M2)(audit) ||
+        !(0,ci_findings/* hasCompleteIssueCount */.KV)(audit, issues.length) ||
+        issues.some((issue) => !issue.severity)) {
+        throw new Error("Cannot evaluate critical findings without a complete audit and all issue severities.");
     }
-    info(`Running: npx ${args.join(" ")}`);
-    try {
-        await exec_exec("npx", args, {
-            env: {
-                ...process.env,
-                VERTAAUX_API_KEY: apiKey,
-            },
-            listeners: {
-                stdout: (data) => {
-                    stdout += data.toString();
-                },
-                stderr: (data) => {
-                    stderr += data.toString();
-                },
-            },
-            silent: false,
-        });
-    }
-    catch (error) {
-        // CLI might have exited with non-zero due to threshold, check if we got JSON
-        core_debug(`CLI stderr: ${stderr}`);
-        if (!stdout.trim()) {
-            throw new Error(`CLI execution failed: ${stderr || error}`);
+}
+/** Reject missing evidence before writing a baseline or announcing a pass. */
+function requireScoreEvidence(audit, thresholds, overall, recorded, update) {
+    const { scores } = audit;
+    const incomplete = (0,ci_findings/* hasIncompleteScan */.M2)(audit);
+    const measured = {
+        overall: overall ?? undefined,
+        usability: scores?.usability ?? scores?.ux,
+        accessibility: scores?.accessibility,
+        clarity: scores?.clarity,
+    };
+    for (const [name, score] of Object.entries(measured)) {
+        const threshold = Reflect.get(thresholds, name) !== undefined;
+        const tracked = recorded && Reflect.get(recorded, name) !== undefined;
+        const saving = update && (name === "overall" || score !== undefined);
+        if (!threshold && !tracked && !saving)
+            continue;
+        // A computed average must not conceal a malformed explicit overall score.
+        const malformedOverall = name === "overall" && scores?.overall !== undefined && !isScore(scores.overall);
+        if (incomplete || Array.isArray(scores) || malformedOverall || !isScore(score)) {
+            const check = threshold ? "threshold" : "baseline";
+            throw new Error(`Cannot evaluate ${name} ${check} without a complete, measured score`);
         }
     }
-    // Parse JSON output
-    try {
-        // Find JSON in output (might have other text around it)
-        const jsonMatch = stdout.match(/\{[\s\S]*\}/);
-        if (!jsonMatch) {
-            throw new Error("No JSON found in CLI output");
-        }
-        return JSON.parse(jsonMatch[0]);
-    }
-    catch (parseError) {
-        error(`Failed to parse CLI output as JSON`);
-        core_debug(`stdout: ${stdout}`);
-        throw new Error(`Failed to parse audit result: ${parseError}`);
-    }
+    return measured;
 }
 /**
  * Check thresholds and determine if check should fail
  */
-function checkThresholds(scores, config, criticalCount, comparison) {
+function checkThresholds(scores, config, criticalCount, comparison, newCritical = 0) {
     const failures = [];
     const warnings = [];
     // Check overall threshold
     if (config.thresholds.overall !== undefined) {
-        const overall = calculateOverallScore(scores);
+        const overall = (0,ci_findings/* calculateOverallScore */.K5)(scores);
         if (overall !== null && overall < config.thresholds.overall) {
             failures.push(`Overall score ${overall} is below threshold ${config.thresholds.overall}`);
         }
@@ -45830,6 +47945,8 @@ function checkThresholds(scores, config, criticalCount, comparison) {
     if (config.failOnCritical && criticalCount > 0) {
         failures.push(`Found ${criticalCount} critical issue(s)`);
     }
+    if (newCritical)
+        failures.push(`${newCritical} new critical finding(s)`);
     // Check regression
     if (comparison?.hasRegression) {
         const message = "Score regression detected compared to baseline";
@@ -45846,6 +47963,73 @@ function checkThresholds(scores, config, criticalCount, comparison) {
         warnings,
     };
 }
+function capitalize(s) {
+    return s.charAt(0).toUpperCase() + s.slice(1);
+}
+/**
+ * Write the GitHub Actions Job Summary (core.summary) and optionally upload
+ * SARIF results to GHAS via github/codeql-action/upload-sarif@v3 (DEVX-04 D-15).
+ *
+ * Exported for testing so the core.summary + SARIF path can be exercised
+ * independently from the full audit entrypoint.
+ */
+async function runSummary(opts) {
+    const { findings, score, auditId, url, uploadSarif = false, toolVersion = "1.0.0" } = opts;
+    const counts = {
+        critical: findings.filter((f) => f.severity?.toLowerCase() === "critical").length,
+        high: findings.filter((f) => f.severity?.toLowerCase() === "high").length,
+        medium: findings.filter((f) => f.severity?.toLowerCase() === "medium").length,
+        low: findings.filter((f) => f.severity?.toLowerCase() === "low").length,
+        info: findings.filter((f) => f.severity?.toLowerCase() === "info").length,
+    };
+    const summary = buildSummary({
+        url,
+        score,
+        jobId: auditId,
+        counts,
+        reportUrl: `https://vertaaux.ai/reports/${auditId}`,
+        timestamp: new Date().toISOString(),
+    });
+    // Write core.summary Job Summary (RESEARCH Pattern 6).
+    await summary_summary
+        .addHeading(summary.heading)
+        .addRaw(summary.runDetails)
+        .addBreak()
+        .addTable([
+        [
+            { data: "Severity", header: true },
+            { data: "Count", header: true },
+            { data: "Detail", header: true },
+        ],
+        ...summary.rows.map((r) => [
+            `${summary_builder_SEVERITY_EMOJI[r.severity]} ${capitalize(r.severity)}`,
+            String(r.count),
+            r.detail,
+        ]),
+    ])
+        .addLink("Full report", summary.reportUrl)
+        .write();
+    if (uploadSarif) {
+        // Build SARIF document + write to RUNNER_TEMP (T-140-04 mitigation: runner-controlled path).
+        const sarif = buildSarif(findings, { toolVersion });
+        const sarifPath = await writeSarifFile(sarif);
+        // Invoke github/codeql-action/upload-sarif@v3 as a sub-step via exec.
+        // The gh CLI runner resolves the action and invokes it inline.
+        await exec_exec("gh", [
+            "actions",
+            "run",
+            "--field",
+            `sarif_file=${sarifPath}`,
+            "github/codeql-action/upload-sarif@v3",
+        ]).catch(() => {
+            // Fallback: emit a core.notice guiding the caller to add the upload step
+            // themselves if direct invocation is not available (composite-action constraint).
+            notice(`SARIF written to ${sarifPath}. ` +
+                "Add 'uses: github/codeql-action/upload-sarif@v3' with " +
+                `'sarif_file: ${sarifPath}' to upload results to the Security tab.`);
+        });
+    }
+}
 /**
  * Check if running in a pull request context
  */
@@ -45859,6 +48043,38 @@ function isPullRequest() {
 function isMainBranch() {
     const ref = github_context.ref;
     return ref === "refs/heads/main" || ref === "refs/heads/master";
+}
+/** Fail on a typo before the scan instead of silently dropping the link. */
+function readComparisonLink() {
+    const value = getInput("comparison-link") || "false";
+    if (value !== "true" && value !== "false") {
+        throw new Error("Invalid comparison-link value. Use true or false.");
+    }
+    return value === "true";
+}
+/** Resolve PR policy and baseline evidence before starting a potentially paid scan. */
+function prepareBaseline(url, config, updateInput, pathFromConfig) {
+    const policy = getInput("finding-comparison") || "off";
+    if (!["off", "report", "fail-on-new-critical"].includes(policy)) {
+        throw new Error("Invalid finding-comparison policy");
+    }
+    if (policy === "off" || !isPullRequest()) {
+        const update = updateInput === "true" || (config.updateBaselineOnMain && isMainBranch());
+        const stored = loadBaseline(config.baselineFile, config.failOnRegression || update);
+        const baseline = setAsideLegacyEntry(stored, url, { failOnRegression: config.failOnRegression, update });
+        return { policy, baseline, update };
+    }
+    if (pathFromConfig) {
+        throw new Error("Set baseline-file in the workflow to pin the PR comparison path.");
+    }
+    const sha = github_context.payload.pull_request?.base?.sha ?? "";
+    const baseline = loadBaseCommit(config.baselineFile, sha);
+    const basePage = baseline.pages[normalizeUrl(url)];
+    if (!basePage?.findings || !Array.isArray(basePage.findings.issues) ||
+        basePage.issues_count !== basePage.findings.issues.length) {
+        throw new Error("Missing or incomplete findings. Update the baseline on the base branch.");
+    }
+    return { policy, baseline, basePage, update: false };
 }
 /**
  * Main action entrypoint
@@ -45888,6 +48104,7 @@ async function run() {
         const updateBaselineInput = getInput("update-baseline") || "";
         const baselineFileInput = getInput("baseline-file") || "";
         const configFileInput = getInput("config-file") || "";
+        const uploadSarifInput = getBooleanInput("upload-sarif", { required: false });
         // Load config file and merge with inputs
         const fileConfig = loadConfig(configFileInput);
         const config = mergeConfig(fileConfig, {
@@ -45915,29 +48132,42 @@ async function run() {
         if (!wait) {
             core_warning("wait=false is not recommended for CI - results may not be available");
         }
+        const { policy, baseline, basePage, update } = prepareBaseline(url, config, updateBaselineInput, Boolean(fileConfig.baseline_file && !baselineFileInput));
+        const shouldLinkReport = readComparisonLink();
+        const recorded = config.failOnRegression || update ? recordedScores(baseline, url) : undefined;
         // Execute CLI
-        const cliResult = await executeCli(url, config.mode, timeout, apiKey);
-        if (cliResult.error) {
-            throw new Error(`Audit failed: ${cliResult.error}`);
-        }
-        if (cliResult.status === "failed") {
-            throw new Error(`Audit failed: ${cliResult.error || "Unknown error"}`);
-        }
+        const rawResult = await executeCli(url, config.mode, timeout, apiKey);
+        const cliResult = readAudit(rawResult);
+        const visibility = readFindingVisibility(cliResult);
+        const visibilityNote = checkFindingVisibility(visibility, {
+            failOnCritical: config.failOnCritical,
+            isComparing: Boolean(basePage),
+        });
         // Extract data from result
         const scores = cliResult.scores || {};
         const issues = normalizeIssues(cliResult.issues);
+        const overallScore = (0,ci_findings/* calculateOverallScore */.K5)(scores);
+        const measured = requireScoreEvidence(cliResult, config.thresholds, overallScore, recorded, update);
+        if (config.failOnCritical)
+            requireCompleteFindings(cliResult, issues);
+        if (config.failOnCritical || (basePage && policy === "fail-on-new-critical")) {
+            requireKnownSeverities(issues);
+        }
         const { total: issuesCount, critical: criticalCount } = countIssuesBySeverity(issues);
-        const overallScore = calculateOverallScore(scores);
         const jobId = cliResult.job_id || "";
         const reportUrl = `https://vertaaux.ai/reports/${jobId}`;
-        // Load baseline and compare
-        const baseline = loadBaseline(config.baselineFile);
-        const comparison = compareToBaseline(baseline, url, {
-            overall: overallScore ?? undefined,
-            usability: scores.usability ?? scores.ux,
-            accessibility: scores.accessibility,
-            clarity: scores.clarity,
-        }, config.regressionThreshold);
+        const current = basePage || (policy !== "off" && update && canSaveFindings(visibility))
+            ? (0,ci_findings/* snapshot */.P9)(cliResult, url, config.mode)
+            : undefined;
+        const changes = basePage && current
+            ? compareFindings(basePage.findings, current, { shouldLinkReport })
+            : undefined;
+        const criticalFailure = policy === "fail-on-new-critical" ? changes?.counts.newCritical ?? 0 : 0;
+        if (changes)
+            setOutput("finding-counts", JSON.stringify(changes.counts));
+        if (changes?.comparisonUrl)
+            setOutput("comparison-url", changes.comparisonUrl);
+        const comparison = compareToBaseline(baseline, url, measured, config.regressionThreshold);
         // Set outputs
         setOutput("job-id", jobId);
         setOutput("overall-score", overallScore?.toString() || "");
@@ -45947,7 +48177,7 @@ async function run() {
         setOutput("issues-count", issuesCount.toString());
         setOutput("critical-count", criticalCount.toString());
         setOutput("report-url", reportUrl);
-        setOutput("result-json", JSON.stringify(cliResult));
+        setOutput("result-json", JSON.stringify(rawResult));
         setOutput("regression-detected", comparison.hasRegression.toString());
         setOutput("baseline-comparison", JSON.stringify(comparison));
         // Log summary
@@ -45955,9 +48185,30 @@ async function run() {
         info(`Job ID: ${jobId}`);
         info(`Overall Score: ${overallScore ?? "N/A"}`);
         info(`Issues: ${issuesCount} (${criticalCount} critical)`);
+        if (visibilityNote)
+            info(visibilityNote);
         info(`Report: ${reportUrl}`);
+        // Write Job Summary (core.summary) + optional SARIF upload (DEVX-04 D-15/D-16).
+        await runSummary({
+            findings: issues,
+            score: overallScore ?? 0,
+            auditId: jobId,
+            url,
+            uploadSarif: uploadSarifInput,
+        });
+        if (visibilityNote)
+            await summary_summary.addRaw("\n" + visibilityNote + "\n").write();
+        if (changes)
+            await summary_summary.addRaw("\n" + changes.markdown + "\n").write();
         if (comparison.isNewPage) {
-            info("New page - no baseline comparison available");
+            const notice = "Regression check skipped. No baseline is available for this page.";
+            if (config.failOnRegression) {
+                core_warning(notice);
+                await summary_summary.addRaw("\n" + notice + "\n").write();
+            }
+            else {
+                info(notice);
+            }
         }
         else if (comparison.hasRegression) {
             core_warning("Regression detected compared to baseline");
@@ -45969,21 +48220,18 @@ async function run() {
                 url,
                 mode: config.mode,
                 jobId,
-                scores: {
-                    overall: overallScore ?? undefined,
-                    usability: scores.usability ?? scores.ux,
-                    accessibility: scores.accessibility,
-                    clarity: scores.clarity,
-                },
+                scores: measured,
                 issues,
                 reportUrl,
             };
             const commentBody = formatComment(auditResult, comparison, {
                 thresholds: config.thresholds,
-                failOnCritical: config.failOnCritical,
+                failOnCritical: config.failOnCritical || Boolean(criticalFailure),
                 failOnRegression: config.failOnRegression,
                 regressionThreshold: config.regressionThreshold,
-            });
+            }, 
+            // A comparison never runs on a restricted view, so only one of these is set.
+            changes?.markdown ?? (visibilityNote && `> **Note:** ${visibilityNote}`));
             try {
                 const octokit = getOctokit(githubToken);
                 const existingId = await findExistingComment(octokit, github_context);
@@ -46004,26 +48252,8 @@ async function run() {
         else if (isPullRequest() && config.commentOnPr && !githubToken) {
             core_warning("PR comment enabled but no github-token provided. Skipping comment.");
         }
-        // Update baseline (typically on main branch)
-        const shouldUpdateBaseline = updateBaselineInput === "true" ||
-            (config.updateBaselineOnMain && isMainBranch());
-        if (shouldUpdateBaseline) {
-            info("Updating baseline file...");
-            try {
-                saveBaseline(config.baselineFile, url, {
-                    overall: overallScore ?? undefined,
-                    usability: scores.usability ?? scores.ux,
-                    accessibility: scores.accessibility,
-                    clarity: scores.clarity,
-                }, issuesCount);
-                info("Baseline updated - commit the changes to persist");
-            }
-            catch (baselineError) {
-                core_warning(`Failed to update baseline: ${baselineError}`);
-            }
-        }
         // Check thresholds
-        const thresholdCheck = checkThresholds(scores, config, criticalCount, comparison);
+        const thresholdCheck = checkThresholds(scores, config, criticalCount, comparison, criticalFailure);
         // Log warnings
         for (const warning of thresholdCheck.warnings) {
             core_warning(warning);
@@ -46033,7 +48263,14 @@ async function run() {
             setFailed(`Audit failed threshold checks: ${message}`);
             return;
         }
-        info("All threshold checks passed");
+        // Never replace a known baseline with evidence from a failed gate.
+        if (update) {
+            saveBaseline(config.baselineFile, url, measured, issuesCount, current);
+            info("Commit the updated baseline to persist it.");
+        }
+        if (!config.failOnRegression || !comparison.isNewPage) {
+            info("All threshold checks passed");
+        }
     }
     catch (error) {
         if (error instanceof Error) {
@@ -46046,5 +48283,7 @@ async function run() {
 }
 run();
 
+var __webpack_exports__runSummary = __webpack_exports__.K;
+export { __webpack_exports__runSummary as runSummary };
 
 //# sourceMappingURL=index.js.map

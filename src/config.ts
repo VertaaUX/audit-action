@@ -10,6 +10,8 @@ import * as path from "path";
 import * as core from "@actions/core";
 import * as yaml from "yaml";
 
+import { readFileNoFollow, resolveInsideCheckout } from "./lib/checkout-path.js";
+
 export interface ThresholdConfig {
   overall?: number;
   usability?: number;
@@ -19,6 +21,7 @@ export interface ThresholdConfig {
 
 export interface FileConfig {
   version?: number;
+  threshold?: number;
   thresholds?: ThresholdConfig;
   fail_on_critical?: boolean;
   fail_on_regression?: boolean;
@@ -57,8 +60,8 @@ export interface MergedConfig {
 const DEFAULT_CONFIG_PATH = ".vertaaux.yml";
 const DEFAULT_BASELINE_PATH = ".vertaaux-baseline.json";
 
-const BASELINE_BASENAME_PATTERN = /^[A-Za-z0-9._-]+\.json$/;
-const CONFIG_BASENAME_PATTERN = /^[A-Za-z0-9._-]+\.(yml|yaml)$/;
+export const BASELINE_BASENAME_PATTERN = /^[A-Za-z0-9._-]+\.json$/;
+export const CONFIG_BASENAME_PATTERN = /^[A-Za-z0-9._-]+\.(yml|yaml)$/;
 
 /**
  * Reject absolute paths, `..` traversal, and basenames that don't match
@@ -145,16 +148,7 @@ export function validateConfigFile(input: string, source: string): string {
  * mirroring the `resolveBaselinePath` pattern in `baseline.ts`.
  */
 function resolveConfigPath(configPath: string): string {
-  const cwd = path.resolve(process.cwd());
-  const filePath = path.resolve(cwd, configPath);
-
-  if (filePath !== cwd && !filePath.startsWith(cwd + path.sep)) {
-    throw new Error(
-      `config path must resolve inside the repository checkout (got: ${filePath})`
-    );
-  }
-
-  return filePath;
+  return resolveInsideCheckout(configPath, "config path", CONFIG_BASENAME_PATTERN);
 }
 
 // Default configuration values
@@ -170,29 +164,56 @@ const DEFAULTS: MergedConfig = {
   mode: "basic",
 };
 
-/**
- * Parse YAML-format thresholds from action input string
- */
-function parseThresholdsInput(input: string): ThresholdConfig {
-  if (!input?.trim()) {
-    return {};
-  }
-  try {
-    const parsed = yaml.parse(input);
-    if (typeof parsed !== "object" || parsed === null) {
-      return {};
-    }
-    return parsed as ThresholdConfig;
-  } catch (error) {
-    core.warning(`Failed to parse thresholds YAML: ${error}`);
-    return {};
-  }
+const SCORE_KEYS = new Set(["overall", "usability", "accessibility", "clarity"]);
+
+// The CLI and Action share .vertaaux.yml. Accept the CLI's VertaauxConfig
+// fields as well, so a misspelled gate cannot silently become a no-op.
+const FILE_KEYS = new Set([
+  "version", "threshold", "thresholds", "fail_on_critical", "fail_on_regression",
+  "regression_threshold", "comment_on_pr", "update_existing_comment",
+  "baseline_file", "update_baseline_on_main", "mode",
+  "$schema", "apiKey", "defaultUrl", "profile", "profiles", "output", "failOn",
+  "baseline", "ci", "timeout", "interval",
+]);
+
+function isMapping(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/**
- * Load configuration from .vertaaux.yml file
- * Returns empty config if file doesn't exist
- */
+function parseThreshold(value: unknown, source: string): number {
+  const numeric = typeof value === "string" && /^(?:\d+|\d*\.\d+)$/.test(value.trim())
+    ? Number(value)
+    : value;
+  if (typeof numeric !== "number" || !Number.isFinite(numeric) || numeric < 0 || numeric > 100) {
+    throw new Error(`${source} must be a number from 0 to 100`);
+  }
+  return numeric;
+}
+
+function readThresholds(value: unknown): ThresholdConfig {
+  if (!isMapping(value) || Object.keys(value).some((key) => !SCORE_KEYS.has(key))) {
+    throw new Error("thresholds must map overall, usability, accessibility or clarity to scores");
+  }
+  return Object.fromEntries(
+    Object.entries(value).map(([key, score]) => [key, parseThreshold(score, `${key} threshold`)])
+  );
+}
+
+// Never include parser diagnostics or user-provided YAML in workflow logs.
+function parseDocument(input: string, source: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    const document = yaml.parseDocument(input);
+    if (document.errors.length || document.warnings.length) throw new Error();
+    parsed = document.toJS();
+  } catch {
+    throw new Error(`Failed to parse ${source}`);
+  }
+  if (!isMapping(parsed)) throw new Error(`${source} must be a YAML mapping`);
+  return parsed;
+}
+
+/** Missing auto-discovered files use defaults. An explicit path is required to exist. */
 export function loadConfig(configPath?: string): FileConfig {
   // Layer 1: validate user-supplied path. The default paths are constants
   // and don't need this; only an explicit `config-file` input does.
@@ -210,46 +231,27 @@ export function loadConfig(configPath?: string): FileConfig {
     // the repository checkout.
     const resolvedPath = resolveConfigPath(tryPath);
 
-    if (fs.existsSync(resolvedPath)) {
-      try {
-        const content = fs.readFileSync(resolvedPath, "utf-8");
-        const parsed = yaml.parse(content) as FileConfig;
-
-        if (typeof parsed !== "object" || parsed === null) {
-          core.warning(`Invalid config file format: ${resolvedPath}`);
-          return {};
-        }
-
-        core.debug(`Loaded config from: ${resolvedPath}`);
-        return parsed;
-      } catch {
-        // Intentionally drop the error contents. The yaml parser surfaces
-        // file content snippets in its error messages (line context around
-        // the parse failure), which would partially defeat the path-
-        // traversal mitigation if the file happens to contain secrets
-        // (e.g. /proc/self/environ, .env). Log the path only.
-        core.warning(`Failed to parse config file at ${resolvedPath}`);
-        return {};
-      }
+    if (!fs.existsSync(resolvedPath)) continue;
+    const parsed = parseDocument(readFileNoFollow(resolvedPath), `config file at ${resolvedPath}`);
+    if (Object.keys(parsed).some((key) => !FILE_KEYS.has(key))) {
+      throw new Error("Unknown config setting. Check Action and CLI field names.");
     }
+    core.debug(`Loaded config from: ${resolvedPath}`);
+    return parsed;
   }
 
+  if (validatedConfigPath) throw new Error("Requested config-file was not found");
   core.debug("No config file found, using defaults");
   return {};
 }
 
-/**
- * Parse boolean from string input
- * Returns default value if input is empty or invalid
- */
-function parseBool(
-  value: string | undefined,
-  defaultValue: boolean
-): boolean {
-  if (value === undefined || value === "") {
-    return defaultValue;
+function booleanSetting(value: unknown, name: string, fallback: boolean): boolean {
+  if (value === undefined) return fallback;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string" && /^(true|false)$/i.test(value)) {
+    return value.toLowerCase() === "true";
   }
-  return value.toLowerCase() !== "false";
+  throw new Error(`${name} must be true or false`);
 }
 
 /**
@@ -261,72 +263,63 @@ export function mergeConfig(
   fileConfig: FileConfig,
   inputs: ActionInputs
 ): MergedConfig {
-  // Start with defaults
-  const config: MergedConfig = { ...DEFAULTS };
-
-  // Apply file config (second priority)
-  if (fileConfig.thresholds) {
-    config.thresholds = { ...config.thresholds, ...fileConfig.thresholds };
-  }
-  if (fileConfig.fail_on_critical !== undefined) {
-    config.failOnCritical = fileConfig.fail_on_critical;
-  }
-  if (fileConfig.fail_on_regression !== undefined) {
-    config.failOnRegression = fileConfig.fail_on_regression;
-  }
-  if (fileConfig.regression_threshold !== undefined) {
-    config.regressionThreshold = fileConfig.regression_threshold;
-  }
-  if (fileConfig.comment_on_pr !== undefined) {
-    config.commentOnPr = fileConfig.comment_on_pr;
-  }
-  if (fileConfig.update_existing_comment !== undefined) {
-    config.updateExistingComment = fileConfig.update_existing_comment;
-  }
-  if (fileConfig.baseline_file) {
-    config.baselineFile = validateBaselineFile(
-      fileConfig.baseline_file,
-      "baseline_file (config)"
-    );
-  }
-  if (fileConfig.update_baseline_on_main !== undefined) {
-    config.updateBaselineOnMain = fileConfig.update_baseline_on_main;
-  }
-  if (fileConfig.mode) {
-    config.mode = fileConfig.mode;
-  }
-
-  // Apply action inputs (highest priority)
-  if (inputs.threshold) {
-    const value = parseInt(inputs.threshold, 10);
-    if (!isNaN(value)) {
-      config.thresholds.overall = value;
+  // .vertaaux.yml may also contain CLI settings. Read only the Action fields.
+  const thresholds = fileConfig.thresholds === undefined
+    ? {}
+    : readThresholds(fileConfig.thresholds);
+  if (fileConfig.threshold !== undefined) {
+    if (thresholds.overall !== undefined) {
+      throw new Error("Use either threshold or thresholds.overall in the config file");
     }
+    thresholds.overall = parseThreshold(fileConfig.threshold, "threshold");
   }
+  if (inputs.threshold) thresholds.overall = parseThreshold(inputs.threshold, "threshold input");
   if (inputs.thresholds) {
-    const parsed = parseThresholdsInput(inputs.thresholds);
-    config.thresholds = { ...config.thresholds, ...parsed };
+    Object.assign(thresholds, readThresholds(parseDocument(inputs.thresholds, "thresholds input")));
   }
-  if (inputs.failOnCritical !== undefined && inputs.failOnCritical !== "") {
-    config.failOnCritical = parseBool(inputs.failOnCritical, config.failOnCritical);
-  }
-  if (inputs.failOnRegression !== undefined && inputs.failOnRegression !== "") {
-    config.failOnRegression = parseBool(inputs.failOnRegression, config.failOnRegression);
-  }
-  if (inputs.commentOnPr !== undefined && inputs.commentOnPr !== "") {
-    config.commentOnPr = parseBool(inputs.commentOnPr, config.commentOnPr);
-  }
-  if (inputs.updateBaseline !== undefined && inputs.updateBaseline !== "") {
-    config.updateBaselineOnMain = parseBool(inputs.updateBaseline, config.updateBaselineOnMain);
+
+  const config: MergedConfig = {
+    ...DEFAULTS,
+    thresholds,
+    failOnCritical: booleanSetting(
+      inputs.failOnCritical || fileConfig.fail_on_critical,
+      "fail-on-critical",
+      DEFAULTS.failOnCritical
+    ),
+    failOnRegression: booleanSetting(
+      inputs.failOnRegression || fileConfig.fail_on_regression,
+      "fail-on-regression",
+      DEFAULTS.failOnRegression
+    ),
+    commentOnPr: booleanSetting(
+      inputs.commentOnPr || fileConfig.comment_on_pr,
+      "comment-on-pr",
+      DEFAULTS.commentOnPr
+    ),
+    updateExistingComment: booleanSetting(
+      fileConfig.update_existing_comment,
+      "update_existing_comment",
+      DEFAULTS.updateExistingComment
+    ),
+    updateBaselineOnMain: booleanSetting(
+      inputs.updateBaseline || fileConfig.update_baseline_on_main,
+      "update-baseline",
+      DEFAULTS.updateBaselineOnMain
+    ),
+    regressionThreshold: fileConfig.regression_threshold === undefined
+      ? DEFAULTS.regressionThreshold
+      : parseThreshold(fileConfig.regression_threshold, "regression_threshold"),
+    mode: inputs.mode || fileConfig.mode || DEFAULTS.mode,
+  };
+  if (fileConfig.baseline_file !== undefined) {
+    if (typeof fileConfig.baseline_file !== "string") throw new Error("baseline_file must be a path");
+    config.baselineFile = validateBaselineFile(fileConfig.baseline_file, "baseline_file (config)");
   }
   if (inputs.baselineFile) {
     config.baselineFile = validateBaselineFile(
       inputs.baselineFile,
       "baseline-file input"
     );
-  }
-  if (inputs.mode) {
-    config.mode = inputs.mode;
   }
 
   return config;
@@ -339,21 +332,13 @@ export function validateConfig(config: MergedConfig): string[] {
   const errors: string[] = [];
 
   const validateThreshold = (name: string, value: number | undefined) => {
-    if (value !== undefined) {
-      if (value < 0 || value > 100) {
-        errors.push(`${name} threshold must be between 0 and 100`);
-      }
+    if (value !== undefined && (!Number.isFinite(value) || value < 0 || value > 100)) {
+      errors.push(`${name} threshold must be between 0 and 100`);
     }
   };
 
-  validateThreshold("overall", config.thresholds.overall);
-  validateThreshold("usability", config.thresholds.usability);
-  validateThreshold("accessibility", config.thresholds.accessibility);
-  validateThreshold("clarity", config.thresholds.clarity);
-
-  if (config.regressionThreshold < 0) {
-    errors.push("regression_threshold must be non-negative");
-  }
+  for (const [key, score] of Object.entries(config.thresholds)) validateThreshold(key, score);
+  validateThreshold("regression", config.regressionThreshold);
 
   return errors;
 }

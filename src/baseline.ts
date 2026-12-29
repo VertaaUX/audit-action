@@ -6,8 +6,13 @@
 /* eslint-disable security/detect-non-literal-fs-filename, security/detect-object-injection -- fs paths are validated by resolveBaselinePath() / validateBaselineFile(); page-keyed object access is the data shape of BaselineData.pages */
 
 import * as fs from "fs";
-import * as path from "path";
+import { execFileSync } from "node:child_process";
+import { sep } from "node:path";
+import type { FindingSnapshot } from "./findings.js";
 import * as core from "@actions/core";
+
+import { BASELINE_BASENAME_PATTERN } from "./config.js";
+import { readFileNoFollow, resolveInsideCheckout, writeFileNoFollow } from "./lib/checkout-path.js";
 
 export interface BaselineScores {
   overall?: number;
@@ -15,6 +20,7 @@ export interface BaselineScores {
   accessibility?: number;
   clarity?: number;
   issues_count?: number;
+  findings?: FindingSnapshot;
 }
 
 export interface BaselineData {
@@ -51,22 +57,13 @@ const DEFAULT_BASELINE_PATH = ".vertaaux-baseline.json";
  * fs APIs without going through that validator (CWE-22 defense in depth).
  */
 function resolveBaselinePath(baselinePath: string | undefined): string {
-  const cwd = path.resolve(process.cwd());
-  const filePath = path.resolve(cwd, baselinePath || DEFAULT_BASELINE_PATH);
-
-  if (filePath !== cwd && !filePath.startsWith(cwd + path.sep)) {
-    throw new Error(
-      `baseline path must resolve inside the repository checkout (got: ${filePath})`
-    );
-  }
-
-  return filePath;
+  return resolveInsideCheckout(baselinePath || DEFAULT_BASELINE_PATH, "baseline path", BASELINE_BASENAME_PATTERN);
 }
 
 /**
  * Normalize URL for baseline key (remove trailing slashes, lowercase)
  */
-function normalizeUrl(url: string): string {
+export function normalizeUrl(url: string): string {
   try {
     const parsed = new URL(url);
     // Remove trailing slash from pathname unless it's just "/"
@@ -83,7 +80,7 @@ function normalizeUrl(url: string): string {
  * Load baseline data from file
  * Returns null if file doesn't exist (new repo scenario)
  */
-export function loadBaseline(baselinePath?: string): BaselineData | null {
+export function loadBaseline(baselinePath?: string, requireValid = false): BaselineData | null {
   const filePath = resolveBaselinePath(baselinePath);
 
   if (!fs.existsSync(filePath)) {
@@ -92,20 +89,89 @@ export function loadBaseline(baselinePath?: string): BaselineData | null {
   }
 
   try {
-    const content = fs.readFileSync(filePath, "utf-8");
+    const content = readFileNoFollow(filePath);
     const data = JSON.parse(content) as BaselineData;
 
     // Validate structure
-    if (typeof data.version !== "number" || typeof data.pages !== "object") {
-      core.warning(`Invalid baseline file structure: ${filePath}`);
-      return null;
+    if (data.version !== 1 || !data.pages || typeof data.pages !== "object" || Array.isArray(data.pages)) {
+      throw new Error("Invalid baseline structure");
     }
 
     return data;
-  } catch (error) {
-    core.warning(`Failed to load baseline file: ${error}`);
+  } catch {
+    // The error text is dropped on purpose: JSON.parse quotes the start of the
+    // file, which a link could point at another file in the checkout (#1203).
+    if (requireValid) throw new Error("Cannot read the existing v1 baseline. Check the file before retrying.");
+    core.warning(`Failed to load baseline file at ${filePath}`);
     return null;
   }
+}
+
+/** Never trust a PR edit to the file that decides its own finding gate. */
+export function loadBaseCommit(baselinePath: string, sha: string): BaselineData {
+  if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error("Missing pull request base SHA");
+  const file = baselinePath.split(sep).join("/");
+  try {
+    const raw = execFileSync("git", ["cat-file", "blob", `${sha}:${file}`], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+      env: { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" },
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    const data = JSON.parse(raw);
+    if (data?.version === 1 && data.pages && typeof data.pages === "object") return data;
+  } catch {
+    // Do not include file contents or untrusted parser errors in runner logs.
+  }
+  throw new Error("Cannot read the baseline at the PR base commit. Commit the baseline and fetch the base SHA.");
+}
+
+export function isScore(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100;
+}
+
+const SCORE_FIELDS = ["overall", "usability", "accessibility", "clarity"];
+const LEGACY_BASELINE = "The stored baseline for this page has no scores. It was written by Action v1.0.4 or earlier.";
+const RECREATE_BASELINE = "To recreate it, run the Action once with update-baseline: true on a trusted branch and commit the file.";
+
+/** Up to v1.0.4 the Action saved only an issue count, because it never read the scores (#2210). */
+function isLegacyEntry(page: BaselineScores | null | undefined): boolean {
+  return typeof page?.issues_count === "number" && page.findings === undefined &&
+    !SCORE_FIELDS.some((field) => Object.hasOwn(page, field));
+}
+
+/**
+ * Treat a legacy entry as a missing baseline, so it never reads as "no regression".
+ * A strict check that cannot replace the entry fails instead.
+ */
+export function setAsideLegacyEntry(
+  baseline: BaselineData | null,
+  url: string,
+  { failOnRegression, update }: { failOnRegression: boolean; update: boolean },
+): BaselineData | null {
+  const key = normalizeUrl(url);
+  if (!baseline || !Object.hasOwn(baseline.pages, key) || !isLegacyEntry(baseline.pages[key])) return baseline;
+  if (failOnRegression && !update) throw new Error(`${LEGACY_BASELINE} ${RECREATE_BASELINE}`);
+
+  core.warning(
+    `${LEGACY_BASELINE} Scores are not compared in this run. ` +
+      (update ? "If the check passes, the Action writes a new baseline." : RECREATE_BASELINE),
+  );
+  const pages = Object.fromEntries(Object.entries(baseline.pages).filter(([page]) => page !== key));
+  return { ...baseline, pages };
+}
+
+/** Missing pages are new. Existing pages must contain usable comparison evidence. */
+export function recordedScores(baseline: BaselineData | null, url: string): BaselineScores | undefined {
+  const key = normalizeUrl(url);
+  if (!baseline || !Object.hasOwn(baseline.pages, key)) return undefined;
+
+  const page = baseline.pages[key];
+  const scores = [page?.overall, page?.usability, page?.accessibility, page?.clarity]
+    .filter((score) => score !== undefined);
+  if (!scores.length || !scores.every(isScore)) {
+    throw new Error("Cannot compare against missing or invalid scores in the stored baseline.");
+  }
+  return page;
 }
 
 /**
@@ -116,12 +182,13 @@ export function saveBaseline(
   baselinePath: string | undefined,
   url: string,
   scores: CurrentScores,
-  issuesCount: number
+  issuesCount: number,
+  findings?: FindingSnapshot,
 ): void {
   const filePath = resolveBaselinePath(baselinePath);
 
   // Load existing baseline or create new
-  let baseline = loadBaseline(baselinePath);
+  let baseline = loadBaseline(baselinePath, true);
 
   if (!baseline) {
     baseline = {
@@ -141,6 +208,7 @@ export function saveBaseline(
     accessibility: scores.accessibility,
     clarity: scores.clarity,
     issues_count: issuesCount,
+    findings,
   };
 
   // Update timestamp
@@ -149,7 +217,7 @@ export function saveBaseline(
   // Write to file
   try {
     const content = JSON.stringify(baseline, null, 2);
-    fs.writeFileSync(filePath, content, "utf-8");
+    writeFileNoFollow(filePath, content);
     core.info(`Baseline updated: ${filePath}`);
   } catch (error) {
     core.warning(`Failed to save baseline file: ${error}`);
@@ -159,7 +227,7 @@ export function saveBaseline(
 
 /**
  * Compare current scores to baseline for regression detection
- * Returns null if URL not in baseline (new page)
+ * Marks an absent URL as a new page
  */
 export function compareToBaseline(
   baseline: BaselineData | null,
@@ -259,6 +327,6 @@ export function createBaseline(
   const filePath = resolveBaselinePath(baselinePath);
 
   const content = JSON.stringify(baseline, null, 2);
-  fs.writeFileSync(filePath, content, "utf-8");
+  writeFileNoFollow(filePath, content);
   core.info(`Baseline created: ${filePath}`);
 }

@@ -3,8 +3,32 @@ import * as exec from "@actions/exec";
 import * as github from "@actions/github";
 
 import { loadConfig, mergeConfig, validateConfig, MergedConfig } from "./config.js";
-import { loadBaseline, saveBaseline, compareToBaseline, ScoreComparison } from "./baseline.js";
+import {
+  loadBaseline,
+  loadBaseCommit,
+  normalizeUrl,
+  saveBaseline,
+  compareToBaseline,
+  recordedScores,
+  setAsideLegacyEntry,
+  isScore,
+  type ScoreComparison,
+  type BaselineScores,
+} from "./baseline.js";
+import { snapshot, compareFindings } from "./findings.js";
+import {
+  calculateOverallScore,
+  hasCompleteIssueCount,
+  hasIncompleteScan,
+} from "../lib/audit/ci-findings.js";
 import { registerInputSecrets } from "./secrets.js";
+import {
+  executeCli,
+  readAudit,
+  readFindingVisibility,
+  type CliResult,
+  type FindingVisibility,
+} from "./cli.js";
 import {
   formatComment,
   postComment,
@@ -13,55 +37,31 @@ import {
   AuditResult,
   AuditIssue,
 } from "./comment.js";
-
-interface CliResult {
-  job_id?: string;
-  status?: string;
-  url?: string;
-  mode?: string;
-  scores?: Record<string, number>;
-  issues?: AuditIssue[] | Record<string, AuditIssue[]>;
-  error?: string;
-}
+import {
+  buildSummary,
+  SEVERITY_EMOJI,
+  getOverallEmoji,
+  type SummaryShape,
+} from "./lib/summary-builder.js";
+import {
+  buildSarif,
+  writeSarifFile,
+  type AuditFinding,
+} from "./lib/sarif-emitter.js";
 
 /**
  * Normalize issues from various formats to array
  */
 function normalizeIssues(issues: CliResult["issues"]): AuditIssue[] {
-  if (Array.isArray(issues)) {
-    return issues;
-  }
-  if (issues && typeof issues === "object") {
-    const values = Object.values(issues);
-    return values.flatMap((value) => (Array.isArray(value) ? value : []));
-  }
-  return [];
-}
-
-/**
- * Calculate overall score from individual scores
- */
-function calculateOverallScore(scores: Record<string, number>): number | null {
-  if (!scores || Object.keys(scores).length === 0) {
-    return null;
-  }
-  // If there's an explicit overall score, use it
-  if (typeof scores.overall === "number") {
-    return scores.overall;
-  }
-  if (typeof scores.ux === "number") {
-    return scores.ux;
-  }
-  // Calculate average of all numeric scores
-  const numericScores = Object.values(scores).filter(
-    (v): v is number => typeof v === "number" && Number.isFinite(v)
-  );
-  if (numericScores.length === 0) {
-    return null;
-  }
-  return Math.round(
-    numericScores.reduce((sum, v) => sum + v, 0) / numericScores.length
-  );
+  const findings = Array.isArray(issues)
+    ? issues
+    : Object.values(issues ?? {}).flat();
+  // Keep result-json intact while the summary, PR comment and SARIF use the
+  // same severity as the critical count and comparison.
+  return findings.map((issue) => ({
+    ...issue,
+    severity: issue?.severity?.trim().toLowerCase(),
+  }));
 }
 
 /**
@@ -71,73 +71,105 @@ function countIssuesBySeverity(issues: AuditIssue[]): {
   total: number;
   critical: number;
 } {
-  const critical = issues.filter(
-    (issue) => issue.severity?.toLowerCase() === "critical"
-  ).length;
+  const critical = issues.filter((issue) => issue.severity === "critical").length;
   return {
     total: issues.length,
     critical,
   };
 }
 
+// "error" and "warning" are the labels of older API responses for high and medium.
+const KNOWN_SEVERITIES = new Set(["critical", "high", "medium", "low", "info", "error", "warning"]);
+const MAX_LABEL_LENGTH = 40;
+
+/** A label the gate does not know could mean critical, so it must not pass. */
+function requireKnownSeverities(issues: AuditIssue[]): void {
+  const unknown = issues.find((issue) => !KNOWN_SEVERITIES.has(issue.severity ?? ""));
+  if (!unknown) return;
+  const label = JSON.stringify(String(unknown.severity).slice(0, MAX_LABEL_LENGTH));
+  throw new Error(
+    `Cannot evaluate critical findings: unknown severity ${label}. ` +
+    "Update the Action, or set fail-on-critical: false to report without this check.",
+  );
+}
+
+/** Stop a check that hidden findings would make wrong. Returns the note for a report that can go on. */
+function checkFindingVisibility(
+  visibility: FindingVisibility,
+  { failOnCritical, isComparing }: { failOnCritical: boolean; isComparing: boolean },
+): string | undefined {
+  if (visibility.kind === "full") return undefined;
+  if (isComparing) {
+    throw new Error(
+      "Cannot compare findings: the API did not return every finding for this account's plan. " +
+      "Set finding-comparison: off, or use a plan that shows all findings.",
+    );
+  }
+  if (visibility.kind === "malformed") {
+    if (failOnCritical) {
+      throw new Error("Cannot evaluate critical findings: the API returned invalid finding visibility data.");
+    }
+    return "The API returned invalid finding visibility data. The counts may not include every finding.";
+  }
+  // The API shows a critical finding first in each category (#2096), so the
+  // critical check stays right when only other findings are hidden.
+  return `The counts cover visible findings only. This account's plan hides ${visibility.hidden} more.`;
+}
+
+/** A snapshot of a restricted view would later report hidden findings as new or resolved. */
+function canSaveFindings(visibility: FindingVisibility): boolean {
+  if (visibility.kind === "full") return true;
+  core.warning(
+    "The baseline keeps scores only, because the API did not return every finding for this account's plan. " +
+    "Finding comparison on pull requests needs a baseline with all findings.",
+  );
+  return false;
+}
+
 /**
- * Execute CLI and capture JSON output
+ * A partial response must never produce a passing critical check, also with
+ * score gates and finding comparison off.
  */
-async function executeCli(
-  url: string,
-  mode: string,
-  timeout: number,
-  apiKey: string
-): Promise<CliResult> {
-  let stdout = "";
-  let stderr = "";
-
-  const args = ["@vertaaux/cli", "audit", url, "--mode", mode, "--wait", "--format", "json"];
-
-  // Add timeout in seconds (CLI uses ms internally but we pass the value)
-  if (timeout > 0) {
-    args.push("--timeout", timeout.toString());
+function requireCompleteFindings(audit: CliResult, issues: AuditIssue[]): void {
+  if (
+    hasIncompleteScan(audit) ||
+    !hasCompleteIssueCount(audit, issues.length) ||
+    issues.some((issue) => !issue.severity)
+  ) {
+    throw new Error("Cannot evaluate critical findings without a complete audit and all issue severities.");
   }
+}
 
-  core.info(`Running: npx ${args.join(" ")}`);
+/** Reject missing evidence before writing a baseline or announcing a pass. */
+function requireScoreEvidence(
+  audit: CliResult,
+  thresholds: MergedConfig["thresholds"],
+  overall: number | null,
+  recorded: BaselineScores | undefined,
+  update: boolean,
+) {
+  const { scores } = audit;
+  const incomplete = hasIncompleteScan(audit);
+  const measured = {
+    overall: overall ?? undefined,
+    usability: scores?.usability ?? scores?.ux,
+    accessibility: scores?.accessibility,
+    clarity: scores?.clarity,
+  };
 
-  try {
-    await exec.exec("npx", args, {
-      env: {
-        ...process.env,
-        VERTAAUX_API_KEY: apiKey,
-      },
-      listeners: {
-        stdout: (data: Buffer) => {
-          stdout += data.toString();
-        },
-        stderr: (data: Buffer) => {
-          stderr += data.toString();
-        },
-      },
-      silent: false,
-    });
-  } catch (error) {
-    // CLI might have exited with non-zero due to threshold, check if we got JSON
-    core.debug(`CLI stderr: ${stderr}`);
-    if (!stdout.trim()) {
-      throw new Error(`CLI execution failed: ${stderr || error}`);
+  for (const [name, score] of Object.entries(measured)) {
+    const threshold = Reflect.get(thresholds, name) !== undefined;
+    const tracked = recorded && Reflect.get(recorded, name) !== undefined;
+    const saving = update && (name === "overall" || score !== undefined);
+    if (!threshold && !tracked && !saving) continue;
+    // A computed average must not conceal a malformed explicit overall score.
+    const malformedOverall = name === "overall" && scores?.overall !== undefined && !isScore(scores.overall);
+    if (incomplete || Array.isArray(scores) || malformedOverall || !isScore(score)) {
+      const check = threshold ? "threshold" : "baseline";
+      throw new Error(`Cannot evaluate ${name} ${check} without a complete, measured score`);
     }
   }
-
-  // Parse JSON output
-  try {
-    // Find JSON in output (might have other text around it)
-    const jsonMatch = stdout.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) {
-      throw new Error("No JSON found in CLI output");
-    }
-    return JSON.parse(jsonMatch[0]) as CliResult;
-  } catch (parseError) {
-    core.error(`Failed to parse CLI output as JSON`);
-    core.debug(`stdout: ${stdout}`);
-    throw new Error(`Failed to parse audit result: ${parseError}`);
-  }
+  return measured;
 }
 
 /**
@@ -147,7 +179,8 @@ function checkThresholds(
   scores: Record<string, number>,
   config: MergedConfig,
   criticalCount: number,
-  comparison: ScoreComparison | null
+  comparison: ScoreComparison | null,
+  newCritical = 0,
 ): { pass: boolean; failures: string[]; warnings: string[] } {
   const failures: string[] = [];
   const warnings: string[] = [];
@@ -195,6 +228,8 @@ function checkThresholds(
     failures.push(`Found ${criticalCount} critical issue(s)`);
   }
 
+  if (newCritical) failures.push(`${newCritical} new critical finding(s)`);
+
   // Check regression
   if (comparison?.hasRegression) {
     const message = "Score regression detected compared to baseline";
@@ -210,6 +245,91 @@ function checkThresholds(
     failures,
     warnings,
   };
+}
+
+export interface RunSummaryOptions {
+  findings: AuditFinding[];
+  score: number;
+  auditId: string;
+  url: string;
+  uploadSarif?: boolean;
+  toolVersion?: string;
+}
+
+function capitalize(s: string): string {
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+/**
+ * Write the GitHub Actions Job Summary (core.summary) and optionally upload
+ * SARIF results to GHAS via github/codeql-action/upload-sarif@v3 (DEVX-04 D-15).
+ *
+ * Exported for testing so the core.summary + SARIF path can be exercised
+ * independently from the full audit entrypoint.
+ */
+export async function runSummary(opts: RunSummaryOptions): Promise<void> {
+  const { findings, score, auditId, url, uploadSarif = false, toolVersion = "1.0.0" } = opts;
+
+  const counts = {
+    critical: findings.filter((f) => f.severity?.toLowerCase() === "critical").length,
+    high: findings.filter((f) => f.severity?.toLowerCase() === "high").length,
+    medium: findings.filter((f) => f.severity?.toLowerCase() === "medium").length,
+    low: findings.filter((f) => f.severity?.toLowerCase() === "low").length,
+    info: findings.filter((f) => f.severity?.toLowerCase() === "info").length,
+  };
+
+  const summary: SummaryShape = buildSummary({
+    url,
+    score,
+    jobId: auditId,
+    counts,
+    reportUrl: `https://vertaaux.ai/reports/${auditId}`,
+    timestamp: new Date().toISOString(),
+  });
+
+  // Write core.summary Job Summary (RESEARCH Pattern 6).
+  await core.summary
+    .addHeading(summary.heading)
+    .addRaw(summary.runDetails)
+    .addBreak()
+    .addTable([
+      [
+        { data: "Severity", header: true },
+        { data: "Count", header: true },
+        { data: "Detail", header: true },
+      ],
+      ...summary.rows.map((r) => [
+        `${SEVERITY_EMOJI[r.severity]} ${capitalize(r.severity)}`,
+        String(r.count),
+        r.detail,
+      ]),
+    ])
+    .addLink("Full report", summary.reportUrl)
+    .write();
+
+  if (uploadSarif) {
+    // Build SARIF document + write to RUNNER_TEMP (T-140-04 mitigation: runner-controlled path).
+    const sarif = buildSarif(findings, { toolVersion });
+    const sarifPath = await writeSarifFile(sarif);
+
+    // Invoke github/codeql-action/upload-sarif@v3 as a sub-step via exec.
+    // The gh CLI runner resolves the action and invokes it inline.
+    await exec.exec("gh", [
+      "actions",
+      "run",
+      "--field",
+      `sarif_file=${sarifPath}`,
+      "github/codeql-action/upload-sarif@v3",
+    ]).catch(() => {
+      // Fallback: emit a core.notice guiding the caller to add the upload step
+      // themselves if direct invocation is not available (composite-action constraint).
+      core.notice(
+        `SARIF written to ${sarifPath}. ` +
+          "Add 'uses: github/codeql-action/upload-sarif@v3' with " +
+          `'sarif_file: ${sarifPath}' to upload results to the Security tab.`,
+      );
+    });
+  }
 }
 
 /**
@@ -228,6 +348,46 @@ function isPullRequest(): boolean {
 function isMainBranch(): boolean {
   const ref = github.context.ref;
   return ref === "refs/heads/main" || ref === "refs/heads/master";
+}
+
+/** Fail on a typo before the scan instead of silently dropping the link. */
+function readComparisonLink(): boolean {
+  const value = core.getInput("comparison-link") || "false";
+  if (value !== "true" && value !== "false") {
+    throw new Error("Invalid comparison-link value. Use true or false.");
+  }
+  return value === "true";
+}
+
+/** Resolve PR policy and baseline evidence before starting a potentially paid scan. */
+function prepareBaseline(
+  url: string,
+  config: MergedConfig,
+  updateInput: string,
+  pathFromConfig: boolean,
+) {
+  const policy = core.getInput("finding-comparison") || "off";
+  if (!["off", "report", "fail-on-new-critical"].includes(policy)) {
+    throw new Error("Invalid finding-comparison policy");
+  }
+  if (policy === "off" || !isPullRequest()) {
+    const update = updateInput === "true" || (config.updateBaselineOnMain && isMainBranch());
+    const stored = loadBaseline(config.baselineFile, config.failOnRegression || update);
+    const baseline = setAsideLegacyEntry(stored, url, { failOnRegression: config.failOnRegression, update });
+    return { policy, baseline, update };
+  }
+
+  if (pathFromConfig) {
+    throw new Error("Set baseline-file in the workflow to pin the PR comparison path.");
+  }
+  const sha = github.context.payload.pull_request?.base?.sha ?? "";
+  const baseline = loadBaseCommit(config.baselineFile, sha);
+  const basePage = baseline.pages[normalizeUrl(url)];
+  if (!basePage?.findings || !Array.isArray(basePage.findings.issues) ||
+      basePage.issues_count !== basePage.findings.issues.length) {
+    throw new Error("Missing or incomplete findings. Update the baseline on the base branch.");
+  }
+  return { policy, baseline, basePage, update: false };
 }
 
 /**
@@ -260,6 +420,7 @@ async function run(): Promise<void> {
     const updateBaselineInput = core.getInput("update-baseline") || "";
     const baselineFileInput = core.getInput("baseline-file") || "";
     const configFileInput = core.getInput("config-file") || "";
+    const uploadSarifInput = core.getBooleanInput("upload-sarif", { required: false });
 
     // Load config file and merge with inputs
     const fileConfig = loadConfig(configFileInput);
@@ -295,37 +456,50 @@ async function run(): Promise<void> {
       );
     }
 
+    const { policy, baseline, basePage, update } = prepareBaseline(
+      url, config, updateBaselineInput, Boolean(fileConfig.baseline_file && !baselineFileInput),
+    );
+    const shouldLinkReport = readComparisonLink();
+
+    const recorded = config.failOnRegression || update ? recordedScores(baseline, url) : undefined;
+
     // Execute CLI
-    const cliResult = await executeCli(url, config.mode, timeout, apiKey);
-
-    if (cliResult.error) {
-      throw new Error(`Audit failed: ${cliResult.error}`);
-    }
-
-    if (cliResult.status === "failed") {
-      throw new Error(`Audit failed: ${cliResult.error || "Unknown error"}`);
-    }
+    const rawResult = await executeCli(url, config.mode, timeout, apiKey);
+    const cliResult = readAudit(rawResult);
+    const visibility = readFindingVisibility(cliResult);
+    const visibilityNote = checkFindingVisibility(visibility, {
+      failOnCritical: config.failOnCritical,
+      isComparing: Boolean(basePage),
+    });
 
     // Extract data from result
     const scores = cliResult.scores || {};
     const issues = normalizeIssues(cliResult.issues);
+    const overallScore = calculateOverallScore(scores);
+    const measured = requireScoreEvidence(cliResult, config.thresholds, overallScore, recorded, update);
+    if (config.failOnCritical) requireCompleteFindings(cliResult, issues);
+    if (config.failOnCritical || (basePage && policy === "fail-on-new-critical")) {
+      requireKnownSeverities(issues);
+    }
     const { total: issuesCount, critical: criticalCount } =
       countIssuesBySeverity(issues);
-    const overallScore = calculateOverallScore(scores);
     const jobId = cliResult.job_id || "";
     const reportUrl = `https://vertaaux.ai/reports/${jobId}`;
 
-    // Load baseline and compare
-    const baseline = loadBaseline(config.baselineFile);
+    const current = basePage || (policy !== "off" && update && canSaveFindings(visibility))
+      ? snapshot(cliResult, url, config.mode)
+      : undefined;
+    const changes = basePage && current
+      ? compareFindings(basePage.findings, current, { shouldLinkReport })
+      : undefined;
+    const criticalFailure = policy === "fail-on-new-critical" ? changes?.counts.newCritical ?? 0 : 0;
+    if (changes) core.setOutput("finding-counts", JSON.stringify(changes.counts));
+    if (changes?.comparisonUrl) core.setOutput("comparison-url", changes.comparisonUrl);
+
     const comparison = compareToBaseline(
       baseline,
       url,
-      {
-        overall: overallScore ?? undefined,
-        usability: scores.usability ?? scores.ux,
-        accessibility: scores.accessibility,
-        clarity: scores.clarity,
-      },
+      measured,
       config.regressionThreshold
     );
 
@@ -338,7 +512,7 @@ async function run(): Promise<void> {
     core.setOutput("issues-count", issuesCount.toString());
     core.setOutput("critical-count", criticalCount.toString());
     core.setOutput("report-url", reportUrl);
-    core.setOutput("result-json", JSON.stringify(cliResult));
+    core.setOutput("result-json", JSON.stringify(rawResult));
     core.setOutput("regression-detected", comparison.hasRegression.toString());
     core.setOutput("baseline-comparison", JSON.stringify(comparison));
 
@@ -347,10 +521,29 @@ async function run(): Promise<void> {
     core.info(`Job ID: ${jobId}`);
     core.info(`Overall Score: ${overallScore ?? "N/A"}`);
     core.info(`Issues: ${issuesCount} (${criticalCount} critical)`);
+    if (visibilityNote) core.info(visibilityNote);
     core.info(`Report: ${reportUrl}`);
 
+    // Write Job Summary (core.summary) + optional SARIF upload (DEVX-04 D-15/D-16).
+    await runSummary({
+      findings: issues as AuditFinding[],
+      score: overallScore ?? 0,
+      auditId: jobId,
+      url,
+      uploadSarif: uploadSarifInput,
+    });
+
+    if (visibilityNote) await core.summary.addRaw("\n" + visibilityNote + "\n").write();
+    if (changes) await core.summary.addRaw("\n" + changes.markdown + "\n").write();
+
     if (comparison.isNewPage) {
-      core.info("New page - no baseline comparison available");
+      const notice = "Regression check skipped. No baseline is available for this page.";
+      if (config.failOnRegression) {
+        core.warning(notice);
+        await core.summary.addRaw("\n" + notice + "\n").write();
+      } else {
+        core.info(notice);
+      }
     } else if (comparison.hasRegression) {
       core.warning("Regression detected compared to baseline");
     }
@@ -363,12 +556,7 @@ async function run(): Promise<void> {
         url,
         mode: config.mode,
         jobId,
-        scores: {
-          overall: overallScore ?? undefined,
-          usability: scores.usability ?? scores.ux,
-          accessibility: scores.accessibility,
-          clarity: scores.clarity,
-        },
+        scores: measured,
         issues,
         reportUrl,
       };
@@ -378,10 +566,12 @@ async function run(): Promise<void> {
         comparison,
         {
           thresholds: config.thresholds,
-          failOnCritical: config.failOnCritical,
+          failOnCritical: config.failOnCritical || Boolean(criticalFailure),
           failOnRegression: config.failOnRegression,
           regressionThreshold: config.regressionThreshold,
-        }
+        },
+        // A comparison never runs on a restricted view, so only one of these is set.
+        changes?.markdown ?? (visibilityNote && `> **Note:** ${visibilityNote}`),
       );
 
       try {
@@ -405,39 +595,13 @@ async function run(): Promise<void> {
       );
     }
 
-    // Update baseline (typically on main branch)
-    const shouldUpdateBaseline =
-      updateBaselineInput === "true" ||
-      (config.updateBaselineOnMain && isMainBranch());
-
-    if (shouldUpdateBaseline) {
-      core.info("Updating baseline file...");
-      try {
-        saveBaseline(
-          config.baselineFile,
-          url,
-          {
-            overall: overallScore ?? undefined,
-            usability: scores.usability ?? scores.ux,
-            accessibility: scores.accessibility,
-            clarity: scores.clarity,
-          },
-          issuesCount
-        );
-        core.info(
-          "Baseline updated - commit the changes to persist"
-        );
-      } catch (baselineError) {
-        core.warning(`Failed to update baseline: ${baselineError}`);
-      }
-    }
-
     // Check thresholds
     const thresholdCheck = checkThresholds(
       scores,
       config,
       criticalCount,
-      comparison
+      comparison,
+      criticalFailure,
     );
 
     // Log warnings
@@ -451,7 +615,15 @@ async function run(): Promise<void> {
       return;
     }
 
-    core.info("All threshold checks passed");
+    // Never replace a known baseline with evidence from a failed gate.
+    if (update) {
+      saveBaseline(config.baselineFile, url, measured, issuesCount, current);
+      core.info("Commit the updated baseline to persist it.");
+    }
+
+    if (!config.failOnRegression || !comparison.isNewPage) {
+      core.info("All threshold checks passed");
+    }
   } catch (error) {
     if (error instanceof Error) {
       core.setFailed(error.message);
