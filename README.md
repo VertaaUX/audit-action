@@ -77,6 +77,13 @@ jobs:
           echo "Regression: $REGRESSION_DETECTED"
 ```
 
+## Upgrading to 1.3.0
+
+The Action now runs CLI 0.9.0 and verifies the page and scan mode before
+using a baseline. If an older file is refused, follow the
+[baseline recovery steps](CHANGELOG.md#if-the-action-refuses-your-baseline).
+Keep the existing file until you have checked the replacement.
+
 ## Updating a score baseline after an engine change
 
 Each page saves the engine version from its scan manifest. Scores from different
@@ -155,7 +162,7 @@ entry with an invalid score still stops the run.
   the workflow leaves out the matching input. Before, the input defaults
   always won.
 - A failed check no longer updates the baseline.
-- The Action runs CLI 0.8.3, a fixed version, from an empty temporary directory.
+- The Action runs CLI 0.9.0, a fixed version, from an empty temporary directory.
   Earlier versions ran whichever CLI npm selected, from your checkout. The CLI
   no longer sees files in the checkout, such as a project `.npmrc` or its own
   settings in `.vertaaux.yml`. Put npm registry settings in the user-level
@@ -206,12 +213,34 @@ skipped checks, the Action fails before reporting a critical count. A reported
 total that matches the full list is accepted even when a client combined several
 pages. The Action never starts another scan to fill a missing page.
 
-If the scan reports a different final address or an invalid page marker, the
-Action stops before comparing findings, checking scores or updating a baseline.
-Use the final page URL directly and review any baseline known to have come
-from a redirect. A run with all checks, comparisons and updates off retains the
-raw result and warns that it evaluated no checks. Older responses without the
-marker can still be read.
+Finding comparisons and baseline updates also require consistent pagination.
+If the CLI returns a flat list of exactly 100 or 1,000 findings without a
+total, the Action cannot tell whether another page exists. It stops those
+operations and the critical check, even if the original result happened to be
+complete. A declared page size also requires a total when that page is full.
+A report-only run with the critical check disabled can show the returned
+findings with a warning. A confirmed total must match both the list and any
+reported page count.
+
+If the CLI names another page, or the scan reports a different destination,
+the Action stops before checking thresholds, comparing results or updating
+a baseline. Use the final page URL directly and regenerate any baseline
+known to have come from a redirect. An invalid address marker also stops
+these operations. Without a check, comparison or update, a mismatch leaves
+the raw result and report link available with a warning. The Action skips
+score outputs, PR comments and SARIF for that response. Older responses
+without an address marker still work.
+
+If the audit or its scan manifest names a different mode from the one
+sent to the CLI, the Action stops before checking scores or findings,
+comparing results or writing a baseline. A report-only run with no checks,
+comparison or update keeps the raw result and report link with a warning.
+Older responses can omit mode fields for score and critical checks.
+Finding snapshots still require a matching audit mode.
+
+Older snapshots do not record whether findings were hidden. If an earlier
+baseline came from a restricted view, regenerate it from the same trusted
+base with full visibility before relying on comparison counts.
 
 Use scores from 0 to 100 for `overall`, `usability`, `accessibility` and
 `clarity`. Decimal minimums and quoted decimal numbers are supported. A score of
@@ -359,6 +388,18 @@ the Action still has the committed snapshot.
 
 ### Baseline File
 
+Use a separate `baseline-file` for each scan mode when auditing the same URL.
+New rows record the requested mode. When a saved mode or finding profile
+disagrees with the workflow, regression gates, finding comparisons and
+updates stop before the CLI runs. Without one of those operations, the
+Action warns and omits the `baseline-comparison` and `regression-detected`
+outputs. Current scores and independent checks still run.
+
+Older score-only rows are still compared because they have no mode evidence.
+Confirm the original mode before refreshing them on the trusted branch.
+If the old mode is unknown, start a separate baseline file. Older finding
+snapshots already contain the mode in their profile.
+
 The baseline file (`.vertaaux-baseline.json`) tracks scores for each audited URL:
 
 ```json
@@ -367,6 +408,7 @@ The baseline file (`.vertaaux-baseline.json`) tracks scores for each audited URL
   "updated": "2026-01-24T10:30:00Z",
   "pages": {
     "https://example.com/": {
+      "mode": "standard",
       "overall": 82,
       "usability": 85,
       "accessibility": 78,
@@ -409,6 +451,28 @@ update-baseline: ${{ github.ref == 'refs/heads/main' }}
     git diff --staged --quiet || git commit -m "chore: update UX baseline"
     git push
 ```
+
+### Baseline URL identity
+
+The Action uses the full URL as the page key. Hostname case, a default
+port and an omitted root slash identify the same page. Path case, a
+non-root trailing slash, query values and fragments can identify different
+pages. For example, `/Checkout` and `/checkout` keep separate scores.
+
+Earlier v1 files lowercased the entire key and removed a trailing slash.
+New rows carry `exact_url: true`. A legacy findings snapshot or pending
+keyboard check can supply the original address through its profile. If both
+name different pages, the Action stops. It restores an unambiguous key in
+memory and saves it only on a successful requested update.
+
+An old score-only row has no record of the original spelling. An exact
+key still works. If only a folded key exists for a differently spelled
+URL, a strict regression check stops before requesting an audit. Review
+the URL on the trusted branch. Rename the key to the original address
+if known, or seed a fresh baseline under the exact URL and review the
+diff before committing it. A baseline already overwritten by an older
+version cannot recover its previous score automatically. Use the same
+Action version for all writers to a shared file.
 
 ### Regression Behavior
 
@@ -637,12 +701,6 @@ jobs:
 ## License
 
 MIT
-
-## Running the Action tests
-
-Use Node.js 24.24.0 or a newer 24.x for local Action development. Install the repository and Action dependencies with `npm ci` at the repository root and `npm ci --prefix action`. Run `npm test --prefix action` from the root to exercise both suites, including the packaged Action against local fixtures.
-
-Use `*.test.ts` for Node tests and `*.vitest.ts` for tests that use Vitest. The Vitest runner uses the repository's existing installation and path aliases.
 
 ## Development
 

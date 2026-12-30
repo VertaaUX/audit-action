@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { StringDecoder } from "node:string_decoder";
 
 import * as core from "@actions/core";
 import * as exec from "@actions/exec";
@@ -8,9 +9,11 @@ import * as exec from "@actions/exec";
 import type { CiAudit } from "../lib/audit/ci-findings.js";
 
 /** Published @vertaaux/cli release the action runs; bump deliberately. */
-export const PINNED_CLI_VERSION = "0.8.3";
+export const PINNED_CLI_VERSION = "0.9.0";
 
 export interface CliResult extends CiAudit {
+  page?: number;
+  per_page?: number;
   scores?: Record<string, number>;
   /** Untyped on purpose: it decides what a gate may trust, so it is checked at runtime. */
   tier_shaping?: unknown;
@@ -69,6 +72,10 @@ export async function executeCli(
   apiKey: string,
   run: typeof exec.exec = exec.exec
 ): Promise<CliOutput> {
+  // A pipe can split a UTF-8 character between buffers. Keep each stream's
+  // partial bytes separate so finding identities survive the round trip.
+  const outDecoder = new StringDecoder("utf8");
+  const errDecoder = new StringDecoder("utf8");
   let stdout = "";
   let stderr = "";
 
@@ -108,16 +115,17 @@ export async function executeCli(
       },
       listeners: {
         stdout: (data: Buffer) => {
-          stdout += data.toString();
+          stdout += outDecoder.write(data);
         },
         stderr: (data: Buffer) => {
-          stderr += data.toString();
+          stderr += errDecoder.write(data);
         },
       },
       silent: false,
     });
   } catch (error) {
     // CLI might have exited with non-zero due to threshold, check if we got JSON
+    stderr += errDecoder.end();
     core.debug(`CLI stderr: ${stderr}`);
     if (!stdout.trim()) {
       throw new Error(`CLI execution failed: ${stderr || error}`);
@@ -125,6 +133,8 @@ export async function executeCli(
   } finally {
     fs.rmSync(cliCwd, { recursive: true, force: true });
   }
+
+  stdout += outDecoder.end();
 
   // Parse JSON output
   try {

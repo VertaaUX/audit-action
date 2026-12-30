@@ -42,6 +42,7 @@ function normalizeText(text: string): string {
   return text
     .toLowerCase()
     .replace(/\s+/g, " ")
+    .trimEnd()
     .replace(/[.,;:!?]+$/g, "")
     .trim();
 }
@@ -58,6 +59,9 @@ function positionalFingerprint(issue: DeltaIssue): string {
 export function compareFindingOccurrences(
   baseline: FindingSnapshot,
   current: FindingSnapshot,
+  // Callers can supply a domain identity without replacing the original
+  // objects that report renderers use to distinguish changed occurrences.
+  identityFor?: (issue: DeltaIssue) => string | undefined,
 ) {
   // Keep every occurrence. A Map<string, DeltaIssue> collapses two elements
   // that fail the same rule with the same message.
@@ -75,8 +79,10 @@ export function compareFindingOccurrences(
   // occurrences, reserve equal ranks before inferring any change in severity.
   for (const fingerprint of [positionalFingerprint, stableFingerprint]) {
     for (const sameRank of [true, false]) {
-      const key = (issue: DeltaIssue) =>
-        sameRank ? `${severityRank(issue.severity)}:${fingerprint(issue)}` : fingerprint(issue);
+      const key = (issue: DeltaIssue) => {
+        const identity = identityFor?.(issue) ?? fingerprint(issue);
+        return sameRank ? `${severityRank(issue.severity)}:${identity}` : identity;
+      };
       const available = new Map<string, number[]>();
       for (const [index, issue] of beforeByRank) {
         if (matchedBaselineIndexes.has(index)) continue;

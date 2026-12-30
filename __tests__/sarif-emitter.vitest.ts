@@ -41,7 +41,7 @@ describe("action SARIF emitter", () => {
 
       const sarif = buildSarif([]);
 
-      expect(sarif.runs[0].tool.driver.name).toBe("VertaaUX");
+      expect(sarif.runs[0]?.tool.driver.name).toBe("VertaaUX");
     },
   );
 
@@ -59,10 +59,11 @@ describe("action SARIF emitter", () => {
       ];
 
       const sarif = buildSarif(findings);
-      const results = sarif.runs[0].results;
+      const results = sarif.runs[0]?.results ?? [];
+      expect(results).toHaveLength(findings.length);
 
       const levels = Object.fromEntries(
-        results.map((r, i) => [findings[i].severity, r.level]),
+        findings.map(({ severity }, i) => [severity, results[i]?.level]),
       );
 
       expect(levels.critical).toBe("error");
