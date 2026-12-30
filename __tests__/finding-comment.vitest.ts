@@ -55,6 +55,15 @@ it("keeps real severity changes on controls reached by both limited walks", () =
   expect(changes.counts).not.toHaveProperty("notChecked");
 });
 
+it("reports a severity increase despite whitespace after punctuation", () => {
+  const prior = { ...audit, issues: [{ ...issue, severity: "high" }] };
+  const current = { ...audit, issues: [{ ...issue, title: "Missing name!\n" }] };
+  const changes = compareFindings(snapshot(prior, url, mode), snapshot(current, url, mode));
+
+  expect(changes.counts).toMatchObject({ added: 0, resolved: 0, regressed: 1, newCritical: 1 });
+  expect(changes.markdown).toContain("0 new, 0 resolved, 0 unchanged, 1 regressed");
+});
+
 it("reports the changed finding alongside the real score delta and neutralizes page text", () => {
   const extra = {
     ...issue,
@@ -86,10 +95,10 @@ it("reserves exact selectors first and never mistakes an index-based ID for a ru
   const moved = { ...issue, selector: "#moved" };
   const current = snapshot({ ...audit, issues: [moved, issue] }, url, mode);
   const result = compareFindings(before, current);
-  expect(result.markdown).toContain(current.issues[0].selector!.slice(0, 8));
-  expect(result.markdown).not.toContain(
-    current.issues[1].selector!.slice(0, 8),
-  );
+  const [added, retained] = current.issues;
+  if (!added?.selector || !retained?.selector) throw new Error("Missing comparison selectors");
+  expect(result.markdown).toContain(added.selector.slice(0, 8));
+  expect(result.markdown).not.toContain(retained.selector.slice(0, 8));
   const synthetic = (index: number) =>
     snapshot(
       { ...audit, issues: [{ ...issue, ruleId: "synthetic/name-" + index }] },

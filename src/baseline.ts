@@ -16,6 +16,10 @@ import { readFileNoFollow, resolveInsideCheckout, writeFileNoFollow } from "./li
 
 export interface BaselineScores {
   engine_version?: string;
+  /** This row uses a case-sensitive canonical URL key. */
+  exact_url?: true;
+  /** Requested scan mode. Older score-only files did not store it. */
+  mode?: string;
   overall?: number;
   usability?: number;
   accessibility?: number;
@@ -69,19 +73,92 @@ function resolveBaselinePath(baselinePath: string | undefined): string {
   return resolveInsideCheckout(baselinePath || DEFAULT_BASELINE_PATH, "baseline path", BASELINE_BASENAME_PATTERN);
 }
 
-/**
- * Normalize URL for baseline key (remove trailing slashes, lowercase)
- */
+/** Match the CLI's HTTPS default and the URL identity in finding snapshots. */
 export function normalizeUrl(url: string): string {
+  const target = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+  return new URL(target).href;
+}
+
+// Earlier v1 files folded case everywhere and removed one trailing slash.
+function legacyKey(url: string): string {
+  const parsed = new URL(url);
+  if (parsed.pathname.length > 1 && parsed.pathname.endsWith("/")) {
+    parsed.pathname = parsed.pathname.slice(0, -1);
+  }
+  return parsed.href.toLowerCase();
+}
+
+function storedProfile(snapshot: FindingSnapshot | undefined): unknown[] | undefined {
+  const profile = snapshot?.profile;
+  if (typeof profile !== "string") return;
   try {
-    const parsed = new URL(url);
-    // Remove trailing slash from pathname unless it's just "/"
-    if (parsed.pathname.length > 1 && parsed.pathname.endsWith("/")) {
-      parsed.pathname = parsed.pathname.slice(0, -1);
-    }
-    return parsed.toString().toLowerCase();
+    const data: unknown = JSON.parse(profile);
+    if (Array.isArray(data)) return data;
   } catch {
-    return url.toLowerCase();
+    // Never log baseline contents or parser errors from the checkout.
+  }
+}
+
+function profileTarget(page: BaselineScores | null | undefined): string | undefined {
+  // A score-only update can leave the pending walk as the sole record of
+  // the original page. Never let a folded key move those scores to a sibling.
+  const active = snapshotTarget(page?.findings);
+  const pending = snapshotTarget(page?.pendingWalk);
+  if (active && pending && active !== pending) {
+    throw new Error("Conflicting baseline URLs. Review the saved page before updating.");
+  }
+  return active ?? pending;
+}
+
+function snapshotTarget(snapshot: FindingSnapshot | undefined): string | undefined {
+  const target = storedProfile(snapshot)?.[0];
+  if (typeof target !== "string") return;
+  try {
+    return new URL(target).href;
+  } catch {
+    // A malformed URL provides no evidence for a legacy key.
+  }
+}
+
+/** Legacy score rows have no mode. Finding snapshots have always included one. */
+export function matchesBaselineMode(page: BaselineScores | undefined, mode: string): boolean {
+  if (page?.mode !== undefined && page.mode !== mode) return false;
+  // A score-only refresh can retain older walk evidence separately. A
+  // contradictory mode must still block a write or strict comparison.
+  return [page?.findings, page?.pendingWalk].every(
+    (snapshot) => snapshot === undefined || storedProfile(snapshot)?.[1] === mode,
+  );
+}
+
+const AMBIGUOUS_BASELINE = "Ambiguous legacy baseline URL. Verify its spelling on the trusted branch before checking regression.";
+
+/** Restore a legacy finding snapshot's actual address before any lookup or write. */
+export function alignBaselinePage(baseline: BaselineData | null, url: string, strict = false): void {
+  if (!baseline) return;
+  const key = normalizeUrl(url);
+  const old = legacyKey(key);
+  const { pages } = baseline;
+  const exact = profileTarget(pages[key]);
+  if (exact && exact !== key && (key !== old || pages[key]?.exact_url || legacyKey(exact) !== key)) {
+    throw new Error("The stored findings profile does not match the baseline URL.");
+  }
+  if (strict && !Object.hasOwn(pages, key) && !/^https?:\/\//i.test(url) && Object.hasOwn(pages, url.toLowerCase())) {
+    throw new Error(AMBIGUOUS_BASELINE);
+  }
+  if (!Object.hasOwn(pages, old)) return;
+  const page = pages[old];
+  if (page?.exact_url === true) return;
+
+  const original = profileTarget(page);
+  if (page && original && legacyKey(original) === old) {
+    if (original === old || (key !== old && key !== original)) return;
+    if (Object.hasOwn(pages, original)) {
+      throw new Error("Conflicting legacy baseline entries. Review the saved URLs before updating.");
+    }
+    pages[original] = page;
+    delete pages[old];
+  } else if (strict && key !== old && !Object.hasOwn(pages, key)) {
+    throw new Error(AMBIGUOUS_BASELINE);
   }
 }
 
@@ -192,7 +269,7 @@ export function saveBaseline(
   url: string,
   scores: CurrentScores,
   issuesCount: number,
-  evidence: Pick<BaselineScores, "findings" | "pendingWalk"> = {},
+  evidence: Pick<BaselineScores, "findings" | "pendingWalk" | "mode"> = {},
   engineVersion?: string,
 ): void {
   const filePath = resolveBaselinePath(baselinePath);
@@ -208,10 +285,16 @@ export function saveBaseline(
     };
   }
 
-  // Normalize URL for consistent keying
+  alignBaselinePage(baseline, url);
   const normalizedUrl = normalizeUrl(url);
 
+  // Recheck the file read for the write, in case it changed during the scan.
+  if (evidence.mode && !matchesBaselineMode(baseline.pages[normalizedUrl], evidence.mode)) {
+    throw new Error("Cannot replace a baseline for a different scan mode.");
+  }
+
   baseline.pages[normalizedUrl] = {
+    exact_url: true,
     engine_version: engineVersion,
     overall: scores.overall ?? scores.ux,
     usability: scores.usability ?? scores.ux,
@@ -325,6 +408,7 @@ export function createBaseline(
   pages: Array<{
     url: string;
     scores: CurrentScores;
+    mode?: string;
     issuesCount: number;
   }>
 ): void {
@@ -337,6 +421,8 @@ export function createBaseline(
   for (const page of pages) {
     const normalizedUrl = normalizeUrl(page.url);
     baseline.pages[normalizedUrl] = {
+      exact_url: true,
+      mode: page.mode,
       overall: page.scores.overall ?? page.scores.ux,
       usability: page.scores.usability ?? page.scores.ux,
       accessibility: page.scores.accessibility,

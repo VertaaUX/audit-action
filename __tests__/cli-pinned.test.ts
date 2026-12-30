@@ -56,7 +56,7 @@ describe("action runs a pinned CLI outside the checkout", () => {
   });
 
   it("pins the CLI release that installs on Node 20 and fetches every findings page", () => {
-    assert.equal(PINNED_CLI_VERSION, "0.8.3");
+    assert.equal(PINNED_CLI_VERSION, "0.9.0");
   });
 
   it("leaves the workflow's PATH to choose the Node that runs the CLI", () => {
@@ -85,5 +85,35 @@ describe("action runs a pinned CLI outside the checkout", () => {
 
   it("passes the API key through the environment", () => {
     assert.equal(recorded[0]?.options.env?.VERTAAUX_API_KEY, "vx_live_test");
+  });
+});
+
+describe("CLI output split across writes", () => {
+  for (const label of ["ä", "€", "🚀"]) {
+    it(`keeps ${label} intact at every internal byte boundary, even on a nonzero exit`, async () => {
+      const result = {
+        status: "completed",
+        issues: [{ title: `Missing ${label} name`, selector: "#käyttö", severity: "critical" }],
+      };
+      const bytes = Buffer.from(JSON.stringify(result));
+      for (let i = 1; i < Buffer.byteLength(label); i++) {
+        const cut = bytes.indexOf(label) + i;
+        const run: typeof exec.exec = async (_command, _args, options) => {
+          options?.listeners?.stdout?.(bytes.subarray(0, cut));
+          options?.listeners?.stdout?.(bytes.subarray(cut));
+          throw new Error("CLI threshold failed");
+        };
+        assert.deepEqual(await executeCli("https://example.test", "basic", 0, "test", run), result);
+      }
+    });
+  }
+
+  it("preserves split diagnostics when the CLI fails without JSON", async () => {
+    const bytes = Buffer.from("Tarkista käyttö");
+    const run: typeof exec.exec = async (_command, _args, options) => {
+      for (const byte of bytes) options?.listeners?.stderr?.(Buffer.from([byte]));
+      throw new Error("CLI failed");
+    };
+    await assert.rejects(executeCli("https://example.test", "basic", 0, "test", run), /Tarkista käyttö/);
   });
 });

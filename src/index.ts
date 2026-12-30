@@ -4,6 +4,8 @@ import * as github from "@actions/github";
 
 import { loadConfig, mergeConfig, validateConfig, MergedConfig } from "./config.js";
 import {
+  alignBaselinePage,
+  matchesBaselineMode,
   loadBaseline,
   loadBaseCommit,
   normalizeUrl,
@@ -134,7 +136,6 @@ function canSaveFindings(visibility: FindingVisibility): boolean {
 function requireCompleteFindings(audit: CliResult, issues: AuditIssue[]): void {
   if (
     hasIncompleteScan(audit) ||
-    !hasCompleteIssueCount(audit, issues.length) ||
     issues.some((issue) => !issue.severity)
   ) {
     throw new Error("Cannot evaluate critical findings without a complete audit and all issue severities.");
@@ -374,6 +375,7 @@ function prepareBaseline(
   if (policy === "off" || !isPullRequest()) {
     const update = updateInput === "true" || (config.updateBaselineOnMain && isMainBranch());
     const stored = loadBaseline(config.baselineFile, config.failOnRegression || update);
+    alignBaselinePage(stored, url, config.failOnRegression);
     const baseline = setAsideLegacyEntry(stored, url, { failOnRegression: config.failOnRegression, update });
     return { policy, baseline, update };
   }
@@ -383,6 +385,7 @@ function prepareBaseline(
   }
   const sha = github.context.payload.pull_request?.base?.sha ?? "";
   const baseline = loadBaseCommit(config.baselineFile, sha);
+  alignBaselinePage(baseline, url);
   const basePage = baseline.pages[normalizeUrl(url)];
   if (!basePage?.findings || !Array.isArray(basePage.findings.issues) ||
       basePage.issues_count !== basePage.findings.issues.length) {
@@ -391,24 +394,94 @@ function prepareBaseline(
   return { policy, baseline, basePage, update: false };
 }
 
-/** A page redirect cannot establish the state of the requested page. */
-function checkPageEvidence(
+function prepareScores(url: string, config: MergedConfig, prepared: ReturnType<typeof prepareBaseline>) {
+  const { baseline, basePage, update } = prepared;
+  const compatible = matchesBaselineMode(baseline?.pages[normalizeUrl(url)], config.mode);
+  if (!compatible) {
+    const message = "Baseline mode is invalid or differs from the requested mode. Use a separate baseline-file for each mode.";
+    if (basePage || config.failOnRegression || update) throw new Error(message);
+    core.warning(message + " Skipping the score comparison.");
+  }
+
+  const recorded = config.failOnRegression || update ? recordedScores(baseline, url) : undefined;
+  return { compatible, recorded };
+}
+
+const DEFAULT_PAGE_SIZE = 100;
+const MAX_PAGE_SIZE = 1000;
+
+// The CLI can join multiple pages but retain the first page's metadata.
+// Stored web reports are not paged, so enforce the wire format only here.
+function hasCompleteCliFindings(audit: CliResult, count: number): boolean {
+  if (!hasCompleteIssueCount(audit, count)) return false;
+  const { page, per_page: size, total_pages: pages } = audit;
+  if (page !== undefined && page !== 1) return false;
+  if (size !== undefined && (!Number.isSafeInteger(size) || size <= 0)) return false;
+
+  if (audit.total_issues !== undefined) {
+    return pages === undefined || pages === Math.ceil(count / (size ?? DEFAULT_PAGE_SIZE)) ||
+      (count === 0 && pages === 1);
+  }
+
+  // Older inline responses lack totals. A flat list exactly filling a v1
+  // page cannot be distinguished from the front of a larger result.
+  if (!Array.isArray(audit.issues)) return true;
+  if (size !== undefined) return count < size;
+  return count !== DEFAULT_PAGE_SIZE && count !== MAX_PAGE_SIZE;
+}
+
+// The scan marker describes navigation within its own job. Also check
+// that the returned job belongs to the URL the workflow requested.
+function matchesAuditTarget(audit: CliResult, url: string): boolean {
+  const marker = audit.metadata?.scanManifest?.targetMatched;
+  if (marker !== undefined && marker !== true) return false;
+  if (audit.url === undefined) return true;
+  try {
+    return typeof audit.url === "string" && new URL(audit.url).href === normalizeUrl(url);
+  } catch {
+    return false;
+  }
+}
+
+function auditMismatch(audit: CliResult, url: string, mode: string): string | undefined {
+  if (!matchesAuditTarget(audit, url)) {
+    return "The scan did not confirm the requested page. Audit the final address directly.";
+  }
+  // Older responses omit these fields. Every mode that is present must agree.
+  const reported = [audit.mode, audit.metadata?.scanManifest?.mode];
+  if (reported.some((value) => value !== undefined && value !== mode)) {
+    return "The scan did not confirm the requested mode. Check the audit and scan manifest.";
+  }
+}
+
+function checkAuditEvidence(
   audit: CliResult,
   url: string,
   config: MergedConfig,
   prepared: ReturnType<typeof prepareBaseline>,
+  findingCount: number,
 ): string | undefined {
-  const marker = audit.metadata?.scanManifest?.targetMatched;
-  if (marker === undefined || marker === true) return;
-
-  const message = "The scan did not confirm the requested page. Audit the final address directly.";
   const { baseline, basePage, update } = prepared;
-  // Even an advisory score delta would compare different pages.
-  if (update || basePage || baseline?.pages[normalizeUrl(url)] ||
-      config.failOnCritical || config.failOnRegression || Object.keys(config.thresholds).length > 0) {
-    throw new Error(message);
+  const needsFindings = config.failOnCritical || Boolean(basePage) || update;
+  const mismatch = auditMismatch(audit, url, config.mode);
+  if (mismatch) {
+    // Existing scores are compared even when regression gating is off.
+    const comparesScores = Boolean(baseline?.pages[normalizeUrl(url)]);
+    if (needsFindings || comparesScores || config.failOnRegression || Object.keys(config.thresholds).length > 0) {
+      throw new Error(mismatch);
+    }
+    return mismatch;
   }
-  return message;
+  if (!hasCompleteCliFindings(audit, findingCount)) {
+    if (config.failOnCritical) {
+      throw new Error("Cannot evaluate critical findings with incomplete audit pagination.");
+    }
+    if (needsFindings) {
+      throw new Error("Incomplete audit pagination. Cannot compare findings or update the baseline.");
+    }
+    core.warning("Incomplete audit pagination. Only the returned findings are shown.");
+  }
+  return mismatch;
 }
 
 async function reportPageMismatch(mismatch: string, rawResult: unknown, jobId?: string): Promise<void> {
@@ -434,7 +507,8 @@ function isExplicitRefresh(updateBaselineInput: string): boolean {
     (branch ? ref === `refs/heads/${branch}` : isMainBranch());
 }
 
-async function reportScoreComparison(comparison: ScoreComparison, strict: boolean): Promise<void> {
+async function reportScoreComparison(comparison: ScoreComparison | null, strict: boolean): Promise<void> {
+  if (!comparison) return;
   core.setOutput("regression-detected", comparison.skippedReason ? "" : comparison.hasRegression.toString());
   core.setOutput("baseline-comparison", JSON.stringify(comparison));
 
@@ -552,12 +626,13 @@ async function run(): Promise<void> {
     const { policy, baseline, basePage, update } = prepared;
     const shouldLinkReport = readComparisonLink();
 
-    const recorded = config.failOnRegression || update ? recordedScores(baseline, url) : undefined;
+    const { compatible, recorded } = prepareScores(url, config, prepared);
 
     // Execute CLI
     const rawResult = await executeCli(url, config.mode, timeout, apiKey);
     const cliResult = readAudit(rawResult);
-    const mismatch = checkPageEvidence(cliResult, url, config, prepared);
+    const issues = normalizeIssues(cliResult.issues);
+    const mismatch = checkAuditEvidence(cliResult, url, config, prepared, issues.length);
     if (mismatch) {
       await reportPageMismatch(mismatch, rawResult, cliResult.job_id);
       return;
@@ -570,7 +645,6 @@ async function run(): Promise<void> {
 
     // Extract data from result
     const scores = cliResult.scores || {};
-    const issues = normalizeIssues(cliResult.issues);
     const overallScore = calculateOverallScore(scores);
     const measured = requireScoreEvidence(cliResult, config.thresholds, overallScore, recorded, update);
     if (config.failOnCritical) requireCompleteFindings(cliResult, issues);
@@ -583,7 +657,7 @@ async function run(): Promise<void> {
     const reportUrl = `https://vertaaux.ai/reports/${jobId}`;
 
     const current = basePage || (policy !== "off" && update && canSaveFindings(visibility))
-      ? snapshot(cliResult, url, config.mode)
+      ? snapshot(cliResult, normalizeUrl(url), config.mode)
       : undefined;
     const changes = basePage && current
       ? compareFindings(basePage.findings, current, { shouldLinkReport })
@@ -593,13 +667,9 @@ async function run(): Promise<void> {
     if (changes?.comparisonUrl) core.setOutput("comparison-url", changes.comparisonUrl);
 
     const engineVersion = auditEngineVersion(cliResult);
-    const comparison = compareToBaseline(
-      baseline,
-      url,
-      measured,
-      config.regressionThreshold,
-      engineVersion,
-    );
+    const comparison = compatible
+      ? compareToBaseline(baseline, url, measured, config.regressionThreshold, engineVersion)
+      : null;
 
     // Set outputs
     core.setOutput("job-id", jobId);
@@ -701,12 +771,12 @@ async function run(): Promise<void> {
       return;
     }
 
-    if (!canUseScores(comparison, engineVersion, config.failOnRegression, update, updateBaselineInput)) return;
+    if (!comparison || !canUseScores(comparison, engineVersion, config.failOnRegression, update, updateBaselineInput)) return;
 
     // Never replace a known baseline with evidence from a failed gate.
     if (update) {
       const evidence = updatedFindings(recorded, current, cliResult.metadata);
-      saveBaseline(config.baselineFile, url, measured, issuesCount, evidence, engineVersion);
+      saveBaseline(config.baselineFile, url, measured, issuesCount, { ...evidence, mode: config.mode }, engineVersion);
       core.info("Commit the updated baseline to persist it.");
     }
 

@@ -20,15 +20,17 @@ const action = parseYaml(readFileSync(join(actionRoot, "action.yml"), "utf8")) a
   inputs: Record<string, { default?: unknown }>;
 };
 const url = "https://example.test/Checkout";
-const cleanAudit = {
+const auditForMode = (mode: string) => ({
   ...measuredEngine,
+  metadata: { scanManifest: { ...measuredEngine.metadata.scanManifest, mode } },
   status: "completed",
   job_id: "fixture-config",
   url,
-  mode: "standard",
+  mode,
   scores: { overall: 80 },
   issues: [],
-};
+});
+const cleanAudit = auditForMode("basic");
 const criticalAudit = {
   ...cleanAudit,
   issues: [
@@ -42,7 +44,7 @@ const criticalAudit = {
   ],
 };
 const envelope = (data: unknown) => ({
-  meta: { command: "audit", version: "0.8.3", args: [] },
+  meta: { command: "audit", version: "0.9.0", args: [] },
   data,
 });
 
@@ -245,7 +247,7 @@ function stored(page: unknown) {
   return JSON.stringify({
     version: 1,
     updated: "2026-12-15T00:00:00.000Z",
-    pages: { [url.toLowerCase()]: page },
+    pages: { [url]: page },
   });
 }
 
@@ -297,7 +299,7 @@ test("a first run stays usable and explicitly reports that regression was skippe
   assert.match(actual.outputs, /"isNewPage":true/);
   assert.match(actual.summary, /regression check skipped/i);
   assert.doesNotMatch(actual.log, /All threshold checks passed/);
-  assert.equal(JSON.parse(actual.saved!).pages[url.toLowerCase()].overall, 80);
+  assert.equal(JSON.parse(actual.saved!).pages[url].overall, 80);
 });
 
 test("strict regression accepts zero, the ux alias and a drop equal to tolerance", () => {
@@ -367,13 +369,13 @@ test("an update replaces a baseline written without scores by v1.0.4", () => {
   assert.equal(actual.status, 0, actual.log);
   assert.match(actual.log, /::warning::.*written by Action v1\.0\.4 or earlier/);
   assert.match(actual.outputs, /"isNewPage":true/);
-  assert.equal(JSON.parse(actual.saved!).pages[url.toLowerCase()].overall, 80);
+  assert.equal(JSON.parse(actual.saved!).pages[url].overall, 80);
 });
 
 test("a main-branch update replaces a baseline written without scores", () => {
   const actual = run({ baseline: legacy, inputs: { ...onMain, "INPUT_UPDATE-BASELINE": "" } });
   assert.equal(actual.status, 0, actual.log);
-  assert.equal(JSON.parse(actual.saved!).pages[url.toLowerCase()].overall, 80);
+  assert.equal(JSON.parse(actual.saved!).pages[url].overall, 80);
 });
 
 test("a strict update without stored scores says that regression was skipped", () => {
@@ -405,7 +407,7 @@ test("a failed gate leaves a baseline without scores intact", () => {
 
 test("replacing one page without scores preserves the other entries", () => {
   const other = { issues_count: 3 };
-  const pages = { [url.toLowerCase()]: { issues_count: 0 }, "https://example.test/other": other };
+  const pages = { [url]: { issues_count: 0 }, "https://example.test/other": other };
   const actual = run({ baseline: JSON.stringify({ version: 1, pages }), inputs: update });
   assert.equal(actual.status, 0, actual.log);
   assert.deepEqual(JSON.parse(actual.saved!).pages["https://example.test/other"], other);
@@ -444,7 +446,7 @@ const refresh = { ...onMain, ...strict, ...update };
 test("save the measured engine, not the latest alias, even with finding comparison off", () => {
   const result = run({ inputs: refresh });
   assert.equal(result.status, 0, result.log);
-  assert.equal(JSON.parse(result.saved!).pages[url.toLowerCase()].engine_version, "5.1.0");
+  assert.equal(JSON.parse(result.saved!).pages[url].engine_version, "5.1.0");
 });
 
 for (const [label, reason, baseline] of [
@@ -473,7 +475,7 @@ test("a deliberate refresh on main keeps minimums and subsequent same-major chec
   const updated = run({ baseline: older, inputs: refresh });
   assert.equal(updated.status, 0, updated.log);
   assert.match(updated.summary, /regression check skipped/i);
-  assert.equal(JSON.parse(updated.saved!).pages[url.toLowerCase()].engine_version, "5.1.0");
+  assert.equal(JSON.parse(updated.saved!).pages[url].engine_version, "5.1.0");
   const lower = run({ baseline: updated.saved, inputs: refresh, audit: { ...cleanAudit, scores: { overall: 70 } } });
   assert.equal(lower.status, 1, lower.log);
   assert.match(lower.outputs, /"delta":-10/);
@@ -498,4 +500,357 @@ test("an absent measured version cannot replace an existing baseline", () => {
   assert.equal(actual.status, 1, actual.log);
   assert.match(actual.log, /engine version/i);
   assert.equal(actual.saved, older);
+});
+
+// The shipped manifest defaults update-baseline to false. Only a blank
+// workflow input lets the file setting control this automatic update.
+const mainPush = { ...onMain, "INPUT_UPDATE-BASELINE": "" };
+const fileUpdate = "update_baseline_on_main: true\n";
+
+// run the packaged Action, including its on-disk v1 baseline.
+const auditPage = (target: string, overall: number) => ({ ...cleanAudit, url: target, scores: { overall } });
+const targetInputs = (target: string) => ({ INPUT_URL: target });
+for (const [first, second] of [
+  ["/Checkout", "/checkout"],
+  ["/checkout", "/Checkout"],
+  ["/cart/", "/cart"],
+  ["/page?sku=A", "/page?sku=a"],
+  ["/page#Top", "/page#top"],
+]) {
+  test(`page identity keeps ${first} and ${second} separate during updates and regression checks`, () => {
+    const a = new URL(first, url).href;
+    const b = new URL(second, url).href;
+    const original = run({ audit: auditPage(a, 96), inputs: { ...targetInputs(a), ...update } });
+    assert.equal(original.status, 0, original.log);
+    const next = run({
+      baseline: original.saved, audit: auditPage(b, 60),
+      inputs: { ...targetInputs(b), ...strict, ...update },
+    });
+    assert.equal(next.status, 0, next.log);
+    assert.match(next.outputs, /"isNewPage":true/);
+    const pages = JSON.parse(next.saved!).pages;
+    assert.equal(pages[a].overall, 96);
+    assert.equal(pages[b].overall, 60);
+
+    const drop = run({ baseline: next.saved, audit: auditPage(a, 75), inputs: { ...targetInputs(a), ...strict } });
+    assert.equal(drop.status, 1, drop.log);
+    assert.match(drop.outputs, /"delta":-21/);
+    assert.equal(drop.saved, next.saved);
+  });
+}
+
+test("page identity treats host case, default ports and the root slash as equivalent", () => {
+  const root = "https://EXAMPLE.test:443";
+  const baseline = JSON.stringify({ version: 1, pages: { "https://example.test/": { overall: 96, engine_version: "5.0.0" } } });
+  const result = run({ baseline, audit: auditPage("https://example.test/", 75), inputs: { ...targetInputs(root), ...strict } });
+  assert.equal(result.status, 1, result.log);
+  assert.match(result.outputs, /"delta":-21/);
+});
+
+for (const [label, inputs] of [
+  ["critical", {}],
+  ["threshold", { "INPUT_FAIL-ON-CRITICAL": "false", INPUT_THRESHOLD: "90" }],
+  ["score baseline", { ...strict, "INPUT_FAIL-ON-CRITICAL": "false" }],
+  ["explicit update", { ...update, "INPUT_FAIL-ON-CRITICAL": "false" }],
+  ["automatic update", { ...mainPush, "INPUT_FAIL-ON-CRITICAL": "false" }],
+] as const) {
+  test(`page identity rejects a contradictory CLI address before ${label}`, () => {
+    const baseline = stored({ overall: 90 });
+    const result = run({ baseline, inputs, config: fileUpdate, audit: auditPage(url.toLowerCase(), 100) });
+    assert.equal(result.status, 1, result.log);
+    assert.match(result.log, /requested page/i);
+    assert.equal(result.outputs, "");
+    assert.equal(result.summary, "");
+    assert.equal(result.saved, baseline);
+  });
+}
+
+test("page identity refuses an ambiguous older score key before a strict audit", () => {
+  const baseline = JSON.stringify({ version: 1, pages: { [url.toLowerCase()]: { overall: 60 } } });
+  const result = run({ baseline, inputs: strict });
+  assertRejectedBeforeAudit(result);
+  assert.match(result.log, /legacy baseline/i);
+  assert.equal(result.saved, baseline);
+});
+
+test("page identity restores an older findings URL from its profile without overwriting it", () => {
+  const old = { overall: 96, engine_version: "5.0.0", findings: { profile: JSON.stringify([url, "basic"]), issues: [] } };
+  const lower = url.toLowerCase();
+  const baseline = JSON.stringify({ version: 1, pages: { [lower]: old } });
+  const drop = run({ baseline, inputs: strict, audit: auditPage(url, 75) });
+  assert.equal(drop.status, 1, drop.log);
+  assert.match(drop.outputs, /"delta":-21/);
+  const saved = run({ baseline, inputs: { ...targetInputs(lower), ...update }, audit: auditPage(lower, 60) });
+  assert.equal(saved.status, 0, saved.log);
+  assert.deepEqual(JSON.parse(saved.saved!).pages[url], old);
+  assert.equal(JSON.parse(saved.saved!).pages[lower].overall, 60);
+});
+
+test("page identity warns instead of announcing a pass on a mismatched report-only response", () => {
+  const result = run({ audit: auditPage(url.toLowerCase(), 100), inputs: { "INPUT_FAIL-ON-CRITICAL": "false" } });
+  assert.equal(result.status, 0, result.log);
+  assert.match(result.log, /requested page/i);
+  assert.doesNotMatch(result.log, /All threshold checks passed/);
+  assert.match(result.summary, /requested page/i);
+  assert.match(result.outputs, /result-json/);
+  assert.doesNotMatch(result.outputs, /overall-score|baseline-comparison|critical-count/);
+  assert.equal(result.saved, undefined);
+});
+
+test("page identity refuses two rows claiming the same legacy URL before a write", () => {
+  const page = { overall: 96, findings: { profile: JSON.stringify([url, "standard"]), issues: [] } };
+  const baseline = JSON.stringify({ version: 1, pages: { [url]: { overall: 60 }, [url.toLowerCase()]: page } });
+  const result = run({ baseline, inputs: update });
+  assertRejectedBeforeAudit(result);
+  assert.equal(result.saved, baseline);
+});
+
+test("page identity rejects a stored finding profile naming an unrelated URL", () => {
+  const page = { overall: 40, findings: { profile: JSON.stringify(["https://example.test/other", "standard"]), issues: [] } };
+  const baseline = stored(page);
+  const result = run({ baseline, inputs: { ...strict, ...update } });
+  assertRejectedBeforeAudit(result);
+  assert.equal(result.saved, baseline);
+});
+
+test("page identity can seed an exact row next to a legacy score without changing it", () => {
+  const old = { overall: 96, issues_count: 7 };
+  const baseline = JSON.stringify({ version: 1, pages: { [url.toLowerCase()]: old } });
+  const result = run({ baseline, inputs: update });
+  assert.equal(result.status, 0, result.log);
+  const pages = JSON.parse(result.saved!).pages;
+  assert.deepEqual(pages[url.toLowerCase()], old);
+  assert.equal(pages[url].overall, 80);
+});
+
+test("page identity never downgrades a protected legacy snapshot during automatic refresh", () => {
+  const page = { overall: 85, findings: { profile: JSON.stringify([url, "standard"]), issues: [] } };
+  const baseline = JSON.stringify({ version: 1, pages: { [url.toLowerCase()]: page } });
+  const result = run({ baseline, inputs: mainPush, config: fileUpdate });
+  assertRejectedBeforeAudit(result);
+  assert.equal(result.saved, baseline);
+});
+
+for (const reported of [null, 123, "not a URL", "https://example.test/checkout"]) {
+  test(`page identity rejects ${JSON.stringify(reported)} even with a positive navigation marker`, () => {
+    const audit = { ...cleanAudit, url: reported, metadata: { scanManifest: { targetMatched: true } } };
+    const result = run({ audit, inputs: update });
+    assert.equal(result.status, 1, result.log);
+    assert.match(result.log, /requested page/i);
+    assert.equal(result.outputs, "");
+    assert.equal(result.saved, undefined);
+  });
+}
+
+test("page identity accepts a matching bare hostname and legacy results without a URL", () => {
+  for (const audit of [cleanAudit, { ...cleanAudit, url: undefined }]) {
+    const result = run({ audit, inputs: targetInputs("example.test/Checkout") });
+    assert.equal(result.status, 0, result.log);
+    assert.match(result.log, /All threshold checks passed/);
+  }
+});
+
+test("page identity protects a legacy bare-host regression key", () => {
+  const baseline = JSON.stringify({ version: 1, pages: { "example.test/checkout": { overall: 99 } } });
+  const result = run({ baseline, inputs: { ...strict, ...targetInputs("example.test/Checkout") } });
+  assertRejectedBeforeAudit(result);
+  assert.match(result.log, /legacy baseline/i);
+  assert.equal(result.saved, baseline);
+});
+
+test("page identity preserves the CLI's bare hostname default for a finding snapshot", () => {
+  const result = run({ inputs: { ...targetInputs("example.test/Checkout"), ...update, "INPUT_FINDING-COMPARISON": "report" } });
+  assert.equal(result.status, 0, result.log);
+  assert.equal(JSON.parse(JSON.parse(result.saved!).pages[url].findings.profile)[0], url);
+});
+
+// a scan can name the right page but contradict the requested mode.
+function modeEvidence(mode: unknown) {
+  return { scanManifest: {
+    ...measuredEngine.metadata.scanManifest, mode, partial: false, requested: ["usability"], completed: ["usability"],
+    skipped: [], advanced: [], advancedCompleted: [], advancedSkipped: [],
+  } };
+}
+
+for (const [label, audit, inputs] of [
+  ["critical check", { ...cleanAudit, mode: "standard" }, {}],
+  ["threshold", { ...cleanAudit, mode: "deep" }, { INPUT_THRESHOLD: "70", "INPUT_FAIL-ON-CRITICAL": "false" }],
+  ["score comparison", { ...cleanAudit, mode: "standard" }, { ...strict, "INPUT_FAIL-ON-CRITICAL": "false" }],
+  ["baseline write", { ...cleanAudit, metadata: modeEvidence("standard") }, { ...update, "INPUT_FAIL-ON-CRITICAL": "false" }],
+  ["workflow choice", cleanAudit, { INPUT_MODE: "deep" }],
+  ["invalid mode", { ...cleanAudit, mode: null }, {}],
+  ["invalid manifest mode", { ...cleanAudit, metadata: modeEvidence("") }, {}],
+] as const) {
+  test(`scan mode rejects contradictory evidence for ${label}`, () => {
+    const baseline = label === "score comparison" || label === "baseline write"
+      ? stored({ overall: 75 }) : undefined;
+    const result = run({
+      baseline, audit, inputs,
+    });
+    assert.equal(result.status, 1, result.log);
+    assert.match(result.log, /requested mode/i);
+    assert.equal(result.outputs, "");
+    assert.equal(result.summary, "");
+    assert.equal(result.saved, baseline);
+  });
+}
+
+test("scan mode keeps report-only diagnostics without attributing scores", () => {
+  const result = run({
+    audit: { ...cleanAudit, mode: "standard" },
+    inputs: { "INPUT_FAIL-ON-CRITICAL": "false" },
+  });
+  assert.equal(result.status, 0, result.log);
+  assert.match(result.log, /requested mode/i);
+  assert.doesNotMatch(result.log, /All threshold checks passed/);
+  assert.match(result.summary, /requested mode/i);
+  assert.match(result.outputs, /result-json/);
+  assert.doesNotMatch(result.outputs, /overall-score|baseline-comparison|critical-count/);
+});
+
+test("scan mode accepts legacy omissions and matching manifest-only evidence", () => {
+  for (const metadata of [undefined, modeEvidence("basic")]) {
+    const result = run({ audit: { ...cleanAudit, mode: undefined, metadata } });
+    assert.equal(result.status, 0, result.log);
+    assert.match(result.outputs, /overall-score/);
+  }
+  const result = run({ audit: { ...cleanAudit, mode: undefined, metadata: modeEvidence("basic") }, inputs: update });
+  assert.equal(result.status, 0, result.log);
+  assert.equal(JSON.parse(result.saved!).pages[url].overall, 80);
+});
+
+// scores from different modes on one URL are not interchangeable.
+test("baseline mode prevents a second mode from masking a 21-point drop", () => {
+  const first = run({ inputs: update, audit: auditPage(url, 96) });
+  assert.equal(first.status, 0, first.log);
+  assert.ok(first.saved);
+  const second = run({
+    baseline: first.saved, inputs: { ...update, INPUT_MODE: "standard" },
+    audit: { ...auditForMode("standard"), scores: { overall: 60 } },
+  });
+  assertRejectedBeforeAudit(second);
+  assert.equal(second.saved, first.saved);
+  const drop = run({ baseline: second.saved, inputs: strict, audit: auditPage(url, 75) });
+  assert.equal(drop.status, 1, drop.log);
+  assert.match(drop.outputs, /"delta":-21/);
+});
+
+for (const mode of ["basic", "standard", "deep"]) {
+  test(`baseline mode records the requested ${mode} mode on score-only updates`, () => {
+    const result = run({ inputs: { ...update, INPUT_MODE: mode }, audit: auditForMode(mode) });
+    assert.equal(result.status, 0, result.log);
+    assert.ok(result.saved);
+    assert.equal(JSON.parse(result.saved).pages[url].mode, mode);
+    const same = run({ baseline: result.saved, inputs: { ...strict, INPUT_MODE: mode }, audit: auditForMode(mode) });
+    assert.equal(same.status, 0, same.log);
+    assert.match(same.outputs, /"delta":0/);
+  });
+}
+
+const otherSnapshot = { profile: JSON.stringify([url, "standard"]), issues: [] };
+for (const [label, fields] of [
+  ["different mode", { mode: "standard" }],
+  ["legacy profile", { findings: otherSnapshot }],
+  ["pending walk contradicting the saved mode", { mode: "basic", pendingWalk: otherSnapshot }],
+  ["contradictory markers", { mode: "basic", findings: otherSnapshot }],
+  ["invalid marker", { mode: "PRIVATE_MODE" }],
+  ["malformed profile", { findings: { profile: "PRIVATE_MODE", issues: [] } }],
+] as const) {
+  test(`baseline mode stops a strict check before scanning for ${label}`, () => {
+    const baseline = stored({ overall: 80, ...fields });
+    const result = run({ baseline, inputs: strict });
+    assertRejectedBeforeAudit(result, "PRIVATE_MODE");
+    assert.match(result.log, /baseline mode/i);
+    assert.equal(result.saved, baseline);
+  });
+}
+
+test("baseline mode protects an automatic update when the config file changes mode", () => {
+  const baseline = stored({ overall: 94, mode: "standard" });
+  const result = run({
+    baseline, inputs: { ...mainPush, INPUT_MODE: "" }, config: fileUpdate + "mode: basic\n", audit: { ...cleanAudit, mode: "basic" },
+  });
+  assertRejectedBeforeAudit(result);
+  assert.equal(result.saved, baseline);
+});
+
+test("baseline mode skips only the optional comparison and keeps independent thresholds", () => {
+  const baseline = stored({ overall: 95, mode: "standard", engine_version: "5.0.0" });
+  for (const threshold of [70, 90]) {
+    const result = run({ baseline, inputs: { INPUT_THRESHOLD: String(threshold) } });
+    assert.equal(result.invoked, true);
+    assert.equal(result.status, threshold > 80 ? 1 : 0, result.log);
+    assert.match(result.log, /baseline mode/i);
+    assert.match(result.outputs, /overall-score/);
+    assert.doesNotMatch(result.outputs, /regression-detected|baseline-comparison/);
+    assert.equal(result.saved, baseline);
+  }
+});
+
+test("baseline mode preserves a legacy score-only check and records mode on refresh", () => {
+  const baseline = stored({ overall: 95, engine_version: "5.0.0" });
+  const drop = run({ baseline, inputs: strict });
+  assert.equal(drop.status, 1, drop.log);
+  assert.match(drop.outputs, /"delta":-15/);
+  const result = run({ baseline, inputs: update });
+  assert.equal(result.status, 0, result.log);
+  assert.ok(result.saved);
+  assert.equal(JSON.parse(result.saved).pages[url].mode, "basic");
+});
+
+for (const [label, inputs] of [
+  ["strict regression", strict],
+  ["explicit update", update],
+  ["automatic update", mainPush],
+] as const) {
+  test('a legacy pending walk protects its mode before ' + label, () => {
+    const baseline = stored({
+      overall: 96, engine_version: "5.0.0",
+      pendingWalk: { profile: JSON.stringify([url, "standard"]), issues: [], limitedWalk: true },
+    });
+    const result = run({ baseline, inputs, config: label === "automatic update" ? fileUpdate : undefined });
+    assertRejectedBeforeAudit(result);
+    assert.match(result.log, /baseline mode/i);
+    assert.equal(result.saved, baseline);
+  });
+}
+
+test("a legacy pending walk with the same mode keeps score regression active", () => {
+  const baseline = stored({
+    overall: 96, engine_version: "5.0.0",
+    pendingWalk: { profile: JSON.stringify([url, "basic"]), issues: [], limitedWalk: true },
+  });
+  const result = run({ baseline, inputs: strict, audit: auditPage(url, 75) });
+  assert.equal(result.status, 1, result.log);
+  assert.match(result.outputs, /"delta":-21/);
+  assert.equal(result.saved, baseline);
+});
+
+test("a legacy pending walk protects its original path and the 21-point drop", () => {
+  const page = {
+    overall: 96, engine_version: "5.0.0",
+    pendingWalk: { profile: JSON.stringify([url, "basic"]), issues: [], limitedWalk: true },
+  };
+  const lower = url.toLowerCase();
+  const baseline = JSON.stringify({ version: 1, pages: { [lower]: page } });
+  const drop = run({ baseline, inputs: strict, audit: auditPage(url, 75) });
+  assert.equal(drop.status, 1, drop.log);
+  assert.match(drop.outputs, /"delta":-21/);
+
+  const refresh = run({ baseline, inputs: { ...targetInputs(lower), ...update }, audit: auditPage(lower, 60) });
+  assert.equal(refresh.status, 0, refresh.log);
+  const pages = JSON.parse(refresh.saved!).pages;
+  assert.deepEqual(pages[url], page);
+  assert.equal(pages[lower].overall, 60);
+});
+
+test("contradictory pending and active URLs cannot replace a score baseline", () => {
+  const baseline = stored({
+    overall: 96, engine_version: "5.0.0", exact_url: true,
+    findings: { profile: JSON.stringify([url, "basic"]), issues: [] },
+    pendingWalk: { profile: JSON.stringify([url.toLowerCase(), "basic"]), issues: [], limitedWalk: true },
+  });
+  const result = run({ baseline, inputs: update });
+  assertRejectedBeforeAudit(result);
+  assert.equal(result.saved, baseline);
 });

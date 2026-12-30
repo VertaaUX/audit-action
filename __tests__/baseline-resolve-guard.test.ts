@@ -136,4 +136,24 @@ describe("baseline.ts resolveBaselinePath guard", () => {
     assert.equal(page?.accessibility, 92);
     assert.equal(page?.issues_count, 3);
   });
+
+  it("baseline mode checks the latest on-disk row before writing", () => {
+    const file = ".scores.json";
+    const url = "https://example.com/Checkout";
+    createBaseline(file, [
+      { url, mode: "deep", scores: { overall: 94 }, issuesCount: 0 },
+      { url: "https://example.com/other", mode: "standard", scores: { overall: 81 }, issuesCount: 1 },
+    ]);
+    const before = fs.readFileSync(file, "utf8");
+    assert.equal(loadBaseline(file)?.pages[url]?.mode, "deep");
+    assert.throws(
+      () => saveBaseline(file, url, { overall: 83 }, 0, { mode: "basic" }, "5.0.0"),
+      /different scan mode/i,
+    );
+    assert.equal(fs.readFileSync(file, "utf8"), before);
+    saveBaseline(file, url, { overall: 82 }, 1, { mode: "deep" }, "5.0.0");
+    const updated = loadBaseline(file);
+    assert.equal(updated?.pages[url]?.overall, 82);
+    assert.equal(updated?.pages["https://example.com/other"]?.mode, "standard");
+  });
 });

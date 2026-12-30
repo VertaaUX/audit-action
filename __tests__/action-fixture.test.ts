@@ -32,7 +32,7 @@ const audit = {
   issues: [issue],
 };
 const envelope = (data: unknown) => ({
-  meta: { command: "audit", version: "0.8.3", args: [] },
+  meta: { command: "audit", version: "0.9.0", args: [] },
   data,
 });
 
@@ -377,7 +377,7 @@ test("limited walk never carries a trap from a different page profile", () => {
   assert.ok(full.baseline);
   const old = JSON.parse(full.baseline);
   const page = Object.values(old.pages)[0] as { findings: { profile: string } };
-  page.findings.profile = "different profile";
+  page.findings.profile = JSON.stringify([url, "standard", "different rules"]);
   const updated = run(limitedWalk, updateFindings, undefined, JSON.stringify(old));
   assert.equal(updated.status, 0, updated.log);
   assert.ok(updated.baseline);
@@ -474,7 +474,7 @@ test("page evidence keeps matching and older scans usable", () => {
 
 test("even a deliberate engine refresh requires a matching page", () => {
   const saved = JSON.parse(saveTargetBase());
-  saved.pages[url.toLowerCase()].engine_version = "4.0.0";
+  saved.pages[url].engine_version = "4.0.0";
   const original = JSON.stringify(saved);
   const actual = run(withTarget(false), {
     ...policy,
@@ -713,7 +713,9 @@ for (const previous of ["absent", "warning"] as const) {
 function withLegacySeverity(severity: string) {
   const base = JSON.parse(saveBase());
   const page = Object.values(base.pages)[0] as { findings: { issues: { severity: string }[] } };
-  page.findings.issues[0].severity = severity;
+  const [first] = page.findings.issues;
+  assert.ok(first, "expected a saved baseline finding");
+  first.severity = severity;
   return JSON.stringify(base);
 }
 
@@ -832,4 +834,140 @@ test("reordering repeated findings does not trip the new-critical gate", () => {
   const escalated = run(envelope({ ...audit, issues: [issue, issue] }), policy, saved.baseline);
   assert.equal(escalated.status, 1, escalated.log);
   assert.match(escalated.outputs, /"newCritical":1/);
+});
+
+test("padding after punctuation cannot turn an existing critical issue into a new one", () => {
+  const padded = { ...issue, title: "Missing name! \n" };
+  const actual = run(envelope({ ...audit, issues: [padded] }), policy, saveBase());
+  assert.equal(actual.status, 0, actual.log);
+  assert.match(actual.summary, /0 new, 0 resolved, 1 unchanged/);
+  assert.match(actual.outputs, /"newCritical":0/);
+});
+
+test("a slower page changes severity instead of becoming a new issue and a fix", () => {
+  const slow = { title: "Slow page load time", severity: "medium" };
+  const verySlow = {
+    title: "Very slow page load time", severity: "high",
+    ruleId: "synthetic/usability-very-slow-page-load-time-12",
+  };
+  const save = (timing: typeof slow) => run(
+    envelope({ ...audit, issues: [timing] }),
+    { ...policy, "INPUT_UPDATE-BASELINE": "true" },
+  ).baseline;
+  const worse = run(envelope({ ...audit, issues: [verySlow] }), policy, save(slow));
+  assert.equal(worse.status, 0, worse.log);
+  assert.match(worse.summary, /0 new, 0 resolved, 0 unchanged, 1 regressed, 0 improved/);
+  assert.match(worse.summary, /Regressed.*Very slow page load time/);
+  assert.match(worse.outputs, /"newCritical":0/);
+
+  const better = run(envelope({ ...audit, issues: [slow] }), policy, save(verySlow));
+  assert.equal(better.status, 0, better.log);
+  assert.match(better.summary, /0 new, 0 resolved, 0 unchanged, 0 regressed, 1 improved/);
+  assert.match(better.summary, /Improved.*Slow page load time/);
+
+  const critical = run(envelope({ ...audit, issues: [verySlow, issue] }), policy, save(slow));
+  assert.equal(critical.status, 1, critical.log);
+  assert.match(critical.outputs, /"newCritical":1/);
+  assert.match(critical.summary, /1 new, 0 resolved, 0 unchanged, 1 regressed, 0 improved/);
+});
+
+// a matching row count alone cannot establish that the last page arrived.
+const withoutCount = { ...audit, issues: firstPage.issues };
+const conflicting = { ...firstPage, total_issues: firstPage.issues.length };
+for (const [label, result] of [
+  ["a full default page without metadata", withoutCount],
+  ["a full maximum page without metadata", { ...audit, issues: Array.from({ length: 1000 }, () => ({ severity: "low" })) }],
+  ["a full custom page without a total", { ...audit, issues: [low], page: 1, per_page: 1 }],
+  ["a matching count but a contradictory page count", conflicting],
+  ["a second page presented as the whole result", { ...audit, issues: [low], page: 2, total_issues: 1 }],
+  ["an invalid page size", { ...audit, issues: [low], per_page: 0, total_issues: 1 }],
+  ["a nonnumeric page count", { ...audit, issues: [low], total_issues: 1, total_pages: "1" }],
+] as const) {
+  test(`pagination evidence blocks a critical pass for ${label}`, () => {
+    const actual = run(envelope(result));
+    assert.equal(actual.status, 1, actual.log);
+    assert.match(actual.log, /Cannot evaluate.*critical/i);
+    assert.doesNotMatch(actual.log, /All threshold checks passed/);
+    assert.doesNotMatch(actual.outputs, /critical-count<</);
+  });
+}
+
+for (const comparison of ["off", "report"]) {
+  test(`pagination evidence preserves the baseline with comparison ${comparison}`, () => {
+    const previous = saveBase();
+    const actual = run(envelope(conflicting), {
+      ...policy,
+      "INPUT_FINDING-COMPARISON": comparison,
+      "INPUT_UPDATE-BASELINE": "true",
+    }, undefined, previous);
+    assert.equal(actual.status, 1, actual.log);
+    assert.match(actual.log, /pagination/i);
+    assert.equal(actual.baseline, previous);
+    assert.doesNotMatch(actual.outputs, /finding-counts/);
+  });
+}
+
+for (const comparison of ["report", "fail-on-new-critical"]) {
+  test(`pagination evidence blocks a false resolution with ${comparison}`, () => {
+    const actual = run(envelope(withoutCount), {
+      ...policy, "INPUT_FINDING-COMPARISON": comparison,
+    }, saveBase());
+    assert.equal(actual.status, 1, actual.log);
+    assert.match(actual.log, /pagination/i);
+    assert.doesNotMatch(actual.summary, /1 resolved/);
+    assert.doesNotMatch(actual.outputs, /finding-counts/);
+  });
+}
+
+test("pagination evidence keeps explicit report-only output and warns", () => {
+  const actual = run(envelope(conflicting), { "INPUT_FAIL-ON-CRITICAL": "false" });
+  assert.equal(actual.status, 0, actual.log);
+  assert.match(actual.log, /pagination/i);
+  assert.ok(actual.outputs.includes(JSON.stringify(envelope(conflicting))));
+});
+
+test("pagination evidence preserves inline groups and confirmed full pages", () => {
+  for (const result of [
+    { ...audit, issues: { accessibility: firstPage.issues } },
+    { ...firstPage, total_issues: 100, total_pages: 1 },
+    { ...firstPage, issues: [], total_issues: 0, total_pages: 0 },
+    { ...firstPage, issues: [], total_issues: 0, total_pages: 1 },
+    { ...audit, issues: [low] },
+    { ...audit, issues: [...firstPage.issues, low] },
+  ]) {
+    const actual = run(envelope(result));
+    assert.equal(actual.status, 0, actual.log);
+    assert.match(actual.log, /All threshold checks passed/);
+    assert.doesNotMatch(actual.log, /pagination/i);
+  }
+});
+
+test("page identity reads a case-preserving finding profile from a legacy PR baseline", () => {
+  const saved = JSON.parse(saveBase());
+  const page = saved.pages[url];
+  delete page.exact_url;
+  const legacy = JSON.stringify({ ...saved, pages: { [url.toLowerCase()]: page } });
+  const result = run(envelope({ ...audit, job_id: "job-current", issues: [] }), policy, legacy);
+  assert.equal(result.status, 0, result.log);
+  assert.match(result.summary, /1 resolved/);
+});
+
+test("page identity rejects a different PR page before looking up its findings", () => {
+  const saved = saveBase();
+  const wrong = url.toLowerCase();
+  const result = run(envelope({ ...audit, url: wrong, issues: [] }), { ...policy, INPUT_URL: wrong }, saved);
+  assert.equal(result.status, 1, result.log);
+  assert.match(result.log, /missing or incomplete findings/i);
+  assert.doesNotMatch(result.summary, /1 resolved/);
+});
+
+test("baseline mode rejects a mismatched finding profile at the pinned PR base before scanning", () => {
+  const original = JSON.parse(saveBase());
+  delete original.pages[url].mode;
+  const result = run(envelope({ ...audit, mode: "basic" }), { ...policy, INPUT_MODE: "basic" }, JSON.stringify(original));
+  assert.equal(result.status, 1, result.log);
+  assert.match(result.log, /baseline mode/i);
+  assert.doesNotMatch(result.log, /Running: npx/);
+  assert.equal(result.outputs, "");
+  assert.equal(result.summary, "");
 });
