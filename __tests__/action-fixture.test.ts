@@ -1,3 +1,4 @@
+import { measuredEngine } from "./fixtures/engine.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -22,6 +23,7 @@ const issue = {
   selector: "#save",
 };
 const audit = {
+  ...measuredEngine,
   status: "completed",
   job_id: "fixture-1",
   url,
@@ -39,6 +41,7 @@ function run(
   result: unknown,
   inputs: Record<string, string> = {},
   base?: string,
+  previous?: string,
 ) {
   const cwd = mkdtempSync(join(tmpdir(), "vx-action-"));
   try {
@@ -52,6 +55,7 @@ function run(
       { mode: 0o700 },
     );
     const file = join(cwd, ".vertaaux-baseline.json");
+    if (previous !== undefined) writeFileSync(file, previous);
     if (base !== undefined) {
       // The PR checkout deliberately disagrees with the immutable base commit.
       const git = (...args: string[]) =>
@@ -276,6 +280,213 @@ function saveBase() {
   assert.ok(!saved.baseline.includes("#save"));
   return saved.baseline;
 }
+
+const trap = { ...issue, ruleId: "custom/keyboard-trap", title: "Tab blocked", selector: "#next" };
+const limitedWalk = envelope({
+  ...audit, issues: [], metadata: { ...audit.metadata, keyboard_walk_partial: true },
+});
+
+for (const comparison of ["report", "fail-on-new-critical"]) {
+  test(`limited walk preserves independent findings in ${comparison}`, () => {
+    const saved = run(envelope({ ...audit, issues: [issue, trap] }), {
+      ...policy, "INPUT_UPDATE-BASELINE": "true",
+    });
+    assert.ok(saved.baseline, saved.log);
+    const actual = run(limitedWalk, { ...policy, "INPUT_FINDING-COMPARISON": comparison }, saved.baseline);
+    assert.equal(actual.status, 0, actual.log);
+    assert.match(actual.outputs, /"notChecked":1/);
+    assert.match(actual.summary, /0 new, 1 resolved, 0 unchanged/);
+    assert.match(actual.summary, /Resolved.*Missing name/);
+    assert.match(actual.summary, /Not checked.*Tab blocked/);
+    assert.doesNotMatch(actual.summary, /Resolved.*Tab blocked/);
+  });
+}
+
+const updateFindings = { ...policy, "INPUT_UPDATE-BASELINE": "true" };
+
+function singlePage(data: string) {
+  return Object.values(JSON.parse(data).pages)[0] as {
+    overall: number; issues_count: number;
+    findings?: { limitedWalk?: boolean; issues: { ruleId: string }[]; jobId?: string };
+  };
+}
+
+test("limited walk can seed a baseline and does not gate a newly reached trap", () => {
+  const prior = run(limitedWalk, updateFindings);
+  assert.equal(prior.status, 0, prior.log);
+  assert.ok(prior.baseline);
+  assert.equal(singlePage(prior.baseline).findings?.limitedWalk, true);
+  const actual = run(envelope({ ...audit, issues: [trap] }), policy, prior.baseline);
+  assert.equal(actual.status, 0, actual.log);
+  assert.match(actual.outputs, /"newCritical":0/);
+  assert.match(actual.outputs, /"notChecked":1/);
+  assert.match(actual.summary, /0 new, 0 resolved, 0 unchanged/);
+  const real = run(envelope({ ...audit, issues: [trap, issue] }), policy, prior.baseline);
+  assert.equal(real.status, 1, real.log);
+  assert.match(real.outputs, /"newCritical":1/);
+});
+
+test("limited walk retains only missed occurrences and complete walks replace them", () => {
+  const order = { ...trap, ruleId: "custom/keyboard-order_mismatch", title: "Focus order" };
+  const full = run(envelope({ ...audit, issues: [trap, trap, order, issue] }), updateFindings);
+  assert.ok(full.baseline);
+  assert.equal(singlePage(full.baseline).findings?.limitedWalk, undefined);
+  let file = full.baseline;
+  for (let i = 0; i < 2; i++) {
+    const saved = run(envelope({ ...audit, issues: [trap], job_id: "short",
+      metadata: { ...audit.metadata, keyboard_walk_partial: true } }), updateFindings, undefined, file);
+    assert.equal(saved.status, 0, saved.log);
+    assert.ok(saved.baseline);
+    file = saved.baseline;
+    const page = singlePage(file);
+    assert.equal(page.issues_count, 3);
+    assert.equal(page.findings?.limitedWalk, true);
+    assert.equal(page.findings?.jobId, undefined);
+    assert.deepEqual(page.findings?.issues.map((item) => item.ruleId), [
+      "accessibility/custom/keyboard-trap", "accessibility/custom/keyboard-trap",
+      "accessibility/custom/keyboard-order_mismatch",
+    ]);
+  }
+  const short = run(limitedWalk, policy, file);
+  assert.equal(short.status, 0, short.log);
+  assert.match(short.outputs, /"notChecked":3/);
+  assert.match(short.outputs, /"resolved":0/);
+  const corrected = run(envelope({ ...audit, issues: [] }), updateFindings, undefined, file);
+  assert.equal(corrected.status, 0, corrected.log);
+  assert.ok(corrected.baseline);
+  assert.equal(singlePage(corrected.baseline).findings?.limitedWalk, undefined);
+  assert.equal(singlePage(corrected.baseline).issues_count, 0);
+});
+
+test("limited walk keeps old keyboard debt through a score-only update without claiming full coverage", () => {
+  const full = run(envelope({ ...audit, issues: [issue, trap] }), updateFindings);
+  assert.ok(full.baseline);
+  const scores = run(limitedWalk, { ...updateFindings, "INPUT_FINDING-COMPARISON": "off" }, undefined, full.baseline);
+  assert.equal(scores.status, 0, scores.log);
+  assert.ok(scores.baseline);
+  assert.equal(singlePage(scores.baseline).findings, undefined);
+  const resumed = run(limitedWalk, updateFindings, undefined, scores.baseline);
+  assert.equal(resumed.status, 0, resumed.log);
+  assert.ok(resumed.baseline);
+  assert.deepEqual(singlePage(resumed.baseline).findings?.issues.map((item) => item.ruleId),
+    ["accessibility/custom/keyboard-trap"]);
+});
+
+test("limited walk never carries a trap from a different page profile", () => {
+  const full = run(envelope({ ...audit, issues: [trap] }), updateFindings);
+  assert.ok(full.baseline);
+  const old = JSON.parse(full.baseline);
+  const page = Object.values(old.pages)[0] as { findings: { profile: string } };
+  page.findings.profile = "different profile";
+  const updated = run(limitedWalk, updateFindings, undefined, JSON.stringify(old));
+  assert.equal(updated.status, 0, updated.log);
+  assert.ok(updated.baseline);
+  assert.deepEqual(singlePage(updated.baseline).findings?.issues, []);
+});
+
+test("limited walk retains standalone score checks", () => {
+  const actual = run(limitedWalk, { "INPUT_FAIL-ON-CRITICAL": "false", INPUT_THRESHOLD: "60" });
+  assert.equal(actual.status, 0, actual.log);
+  assert.match(actual.outputs, /81/);
+});
+
+function withTarget(targetMatched: unknown, issues: (typeof issue)[] = []) {
+  const scanManifest = { ...measuredEngine.metadata.scanManifest, targetMatched };
+  return envelope({ ...audit, issues, metadata: { scanManifest } });
+}
+
+function saveTargetBase() {
+  const saved = run(withTarget(true, [issue]), { ...policy, "INPUT_UPDATE-BASELINE": "true" });
+  assert.equal(saved.status, 0, saved.log);
+  assert.ok(saved.baseline);
+  return saved.baseline;
+}
+
+for (const marker of [false, null, "true"]) {
+  test(`page evidence blocks a critical verdict for ${JSON.stringify(marker)}`, () => {
+    const actual = run(withTarget(marker));
+    assert.equal(actual.status, 1, actual.log);
+    assert.match(actual.log, /requested page/i);
+    assert.equal(actual.outputs, "");
+    assert.doesNotMatch(actual.log, /All threshold checks passed/);
+  });
+}
+
+for (const comparison of ["off", "report"]) {
+  test(`page evidence protects existing baseline bytes with comparison ${comparison}`, () => {
+    const original = saveTargetBase();
+    const actual = run(withTarget(false), {
+      ...policy,
+      "INPUT_FINDING-COMPARISON": comparison,
+      "INPUT_UPDATE-BASELINE": "true",
+    }, undefined, original);
+    assert.equal(actual.status, 1, actual.log);
+    assert.match(actual.log, /requested page/i);
+    assert.equal(actual.baseline, original);
+    assert.equal(actual.outputs, "");
+  });
+}
+
+test("page evidence refuses a false resolution on a pull request", () => {
+  const actual = run(withTarget(false), policy, saveTargetBase());
+  assert.equal(actual.status, 1, actual.log);
+  assert.match(actual.log, /requested page/i);
+  assert.equal(actual.baseline, "{}");
+  assert.doesNotMatch(actual.summary, /1 resolved/);
+  assert.equal(actual.outputs, "");
+});
+
+test("page evidence blocks score comparisons even when regression gating is off", () => {
+  const original = saveTargetBase();
+  const actual = run(withTarget(false), { "INPUT_FAIL-ON-CRITICAL": "false" }, undefined, original);
+  assert.equal(actual.status, 1, actual.log);
+  assert.match(actual.log, /requested page/i);
+  assert.equal(actual.baseline, original);
+  assert.equal(actual.outputs, "");
+});
+
+test("page evidence blocks a passing score threshold from another page", () => {
+  const actual = run(withTarget(false), { "INPUT_FAIL-ON-CRITICAL": "false", INPUT_THRESHOLD: "60" });
+  assert.equal(actual.status, 1, actual.log);
+  assert.match(actual.log, /requested page/i);
+  assert.equal(actual.outputs, "");
+});
+
+test("page evidence permits an explicit report-only scan with a warning", () => {
+  const actual = run(withTarget(false), { "INPUT_FAIL-ON-CRITICAL": "false" });
+  assert.equal(actual.status, 0, actual.log);
+  assert.match(actual.log, /requested page/i);
+  assert.ok(actual.outputs.includes(JSON.stringify(withTarget(false))));
+  assert.match(actual.summary, /No checks were evaluated/);
+  assert.doesNotMatch(actual.outputs, /regression-detected|baseline-comparison|overall-score/);
+  assert.doesNotMatch(actual.log, /All threshold checks passed/);
+  assert.equal(actual.baseline, undefined);
+});
+
+test("page evidence keeps matching and older scans usable", () => {
+  for (const result of [withTarget(true), envelope({ ...audit, issues: [] })]) {
+    const actual = run(result, { "INPUT_UPDATE-BASELINE": "true" });
+    assert.equal(actual.status, 0, actual.log);
+    assert.ok(actual.baseline);
+    assert.doesNotMatch(actual.log, /requested page/i);
+  }
+});
+
+test("even a deliberate engine refresh requires a matching page", () => {
+  const saved = JSON.parse(saveTargetBase());
+  saved.pages[url.toLowerCase()].engine_version = "4.0.0";
+  const original = JSON.stringify(saved);
+  const actual = run(withTarget(false), {
+    ...policy,
+    GITHUB_REF: "refs/heads/main",
+    "INPUT_FAIL-ON-REGRESSION": "true",
+    "INPUT_UPDATE-BASELINE": "true",
+  }, undefined, original);
+  assert.equal(actual.status, 1, actual.log);
+  assert.match(actual.log, /requested page/i);
+  assert.equal(actual.baseline, original);
+  assert.equal(actual.outputs, "");
+});
 
 const restricted = {
   ...audit,

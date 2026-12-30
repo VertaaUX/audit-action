@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.2.0
+
+### Read this before you upgrade
+
+**Refresh your baseline once.** On 29 December 2026 our scan engine moved to
+version 5. It finds more accessibility problems, so many accessibility scores are
+lower than before. Scores from version 4 and 5 cannot be compared:
+
+- The Action now skips that comparison and says so, instead of reporting a
+  regression that did not happen.
+- With `fail-on-regression: true` the check fails until you refresh the baseline.
+- Older baselines can also hold keyboard traps that were never there. We fixed
+  that error on 30 December.
+
+To refresh it, run the Action once on your default branch, with a push or a manual
+run and `update-baseline: true`. Review the file, commit it and remove the input.
+
+**Minimum scores still apply.** If `threshold` or `thresholds` fails after the
+engine change, look at the new findings before you lower the limit.
+
+**Audit the final address.** If the page redirects to another path, such as `/` to
+`/en`, the Action stops before it checks or compares anything. Before, a redirect
+to a login page could look like a fix. Redirects to HTTPS, to or from `www`, and to
+a trailing slash are fine.
+
+### Added
+
+- `finding-counts` has `notChecked`. On long or slow pages the keyboard check can
+  stop early. Keyboard traps and focus order problems that it did not reach are now
+  listed as not checked, not as resolved.
+- `baseline-comparison` has `skippedReason` when the scores cannot be compared.
+
+### Changed
+
+- `comment_on_pr: false` in `.vertaaux.yml` now works when the workflow does not set
+  `comment-on-pr`.
+- A baseline stores the engine version of each page. An automatic update on the main
+  branch cannot replace scores from another engine version.
+- A baseline update after a keyboard check that stopped early keeps the older
+  keyboard findings that it did not reach.
+
+The Action still runs CLI 0.8.3. No input or output was removed.
+
 ## 1.1.0
 
 ### Read this before you upgrade

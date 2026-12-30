@@ -50,9 +50,8 @@ inputs:
     description: 'Fail on score regression (defaults to false unless configured in the file)'
     required: false
   comment-on-pr:
-    description: 'Post comment on pull request'
+    description: 'Post a PR comment (defaults to true unless configured in the file)'
     required: false
-    default: 'true'
   update-baseline:
     description: 'Update baseline file (usually only on main)'
     required: false
@@ -88,13 +87,13 @@ outputs:
   result-json:
     description: 'Full JSON result'
   regression-detected:
-    description: 'Whether a score regression was detected'
+    description: 'Whether a score regression was detected. Empty when engine versions prevent comparison'
   comparison-url:
     description: 'Owner-only comparison when both snapshots identify distinct stored jobs'
   finding-counts:
-    description: 'JSON counts of new, resolved, unchanged and severity changes, when comparable'
+    description: 'JSON counts of new, resolved, unchanged and severity changes, with notChecked when a Tab walk is limited'
   baseline-comparison:
-    description: 'JSON comparison to baseline'
+    description: 'JSON comparison to baseline, including skippedReason when engine versions prevent comparison'
 
 runs:
   using: 'node24'

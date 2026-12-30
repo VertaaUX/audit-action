@@ -48,6 +48,8 @@ export type ScanManifest = ReturnType<typeof scanProfile> & {
   partial: boolean;
   freshness: "required" | "allow-cache";
   cache: "fresh" | "memory" | "persistent";
+  /** Browser address matched the requested URL before and after analysis. */
+  targetMatched?: boolean;
   /** Original observation time, retained when a result is reused. */
   observedAt: string;
 };

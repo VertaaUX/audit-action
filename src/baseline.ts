@@ -15,12 +15,15 @@ import { BASELINE_BASENAME_PATTERN } from "./config.js";
 import { readFileNoFollow, resolveInsideCheckout, writeFileNoFollow } from "./lib/checkout-path.js";
 
 export interface BaselineScores {
+  engine_version?: string;
   overall?: number;
   usability?: number;
   accessibility?: number;
   clarity?: number;
   issues_count?: number;
   findings?: FindingSnapshot;
+  /** A score-only update must not turn old walk findings into a full snapshot. */
+  pendingWalk?: FindingSnapshot;
 }
 
 export interface BaselineData {
@@ -36,6 +39,7 @@ export interface ScoreComparison {
   clarity?: { current: number; baseline: number; delta: number };
   hasRegression: boolean;
   isNewPage: boolean;
+  skippedReason?: "engine-mismatch" | "engine-unknown";
 }
 
 export interface CurrentScores {
@@ -44,6 +48,11 @@ export interface CurrentScores {
   ux?: number;
   accessibility?: number;
   clarity?: number;
+}
+
+/** Never substitute the requested alias ("latest") or the version bundled in the Action. */
+export function measuredVersion(value: unknown): string | undefined {
+  return typeof value === "string" && /^(0|[1-9]\d*)\.\d+\.\d+$/.test(value) ? value : undefined;
 }
 
 const DEFAULT_BASELINE_PATH = ".vertaaux-baseline.json";
@@ -183,7 +192,8 @@ export function saveBaseline(
   url: string,
   scores: CurrentScores,
   issuesCount: number,
-  findings?: FindingSnapshot,
+  evidence: Pick<BaselineScores, "findings" | "pendingWalk"> = {},
+  engineVersion?: string,
 ): void {
   const filePath = resolveBaselinePath(baselinePath);
 
@@ -201,14 +211,14 @@ export function saveBaseline(
   // Normalize URL for consistent keying
   const normalizedUrl = normalizeUrl(url);
 
-  // Update the page entry
   baseline.pages[normalizedUrl] = {
+    engine_version: engineVersion,
     overall: scores.overall ?? scores.ux,
     usability: scores.usability ?? scores.ux,
     accessibility: scores.accessibility,
     clarity: scores.clarity,
-    issues_count: issuesCount,
-    findings,
+    issues_count: evidence.findings?.issues.length ?? issuesCount,
+    ...evidence,
   };
 
   // Update timestamp
@@ -233,7 +243,8 @@ export function compareToBaseline(
   baseline: BaselineData | null,
   url: string,
   currentScores: CurrentScores,
-  regressionThreshold: number = 0
+  regressionThreshold: number = 0,
+  engineVersion?: string,
 ): ScoreComparison {
   // No baseline file at all
   if (!baseline) {
@@ -251,6 +262,16 @@ export function compareToBaseline(
     return {
       hasRegression: false,
       isNewPage: true,
+    };
+  }
+
+  // Score-only v1 files cannot establish which rules produced the scores.
+  const prior = measuredVersion(pageBaseline.engine_version);
+  if (!prior || !engineVersion || prior.split(".")[0] !== engineVersion.split(".")[0]) {
+    return {
+      isNewPage: false,
+      hasRegression: false,
+      skippedReason: prior && engineVersion ? "engine-mismatch" : "engine-unknown",
     };
   }
 

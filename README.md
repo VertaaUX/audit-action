@@ -61,14 +61,39 @@ jobs:
           comment-on-pr: true
 
       - name: Display Results
+        env:
+          OVERALL_SCORE: ${{ steps.audit.outputs.overall-score }}
+          USABILITY_SCORE: ${{ steps.audit.outputs.usability-score }}
+          ACCESSIBILITY_SCORE: ${{ steps.audit.outputs.accessibility-score }}
+          ISSUES_COUNT: ${{ steps.audit.outputs.issues-count }}
+          REPORT_URL: ${{ steps.audit.outputs.report-url }}
+          REGRESSION_DETECTED: ${{ steps.audit.outputs.regression-detected }}
         run: |
-          echo "Overall: ${{ steps.audit.outputs.overall-score }}"
-          echo "Usability: ${{ steps.audit.outputs.usability-score }}"
-          echo "Accessibility: ${{ steps.audit.outputs.accessibility-score }}"
-          echo "Issues: ${{ steps.audit.outputs.issues-count }}"
-          echo "Report: ${{ steps.audit.outputs.report-url }}"
-          echo "Regression: ${{ steps.audit.outputs.regression-detected }}"
+          echo "Overall: $OVERALL_SCORE"
+          echo "Usability: $USABILITY_SCORE"
+          echo "Accessibility: $ACCESSIBILITY_SCORE"
+          echo "Issues: $ISSUES_COUNT"
+          echo "Report: $REPORT_URL"
+          echo "Regression: $REGRESSION_DETECTED"
 ```
+
+## Updating a score baseline after an engine change
+
+Each page saves the engine version from its scan manifest. Scores from different
+engine majors can measure different things. If the versions differ by major or
+either is unknown, the Action skips the score comparison and shows a warning.
+A strict regression check fails until you refresh the baseline. Minimum scores,
+critical findings and the separate finding comparison still apply.
+
+1. Review the new audit and confirm that the page, mode and findings are expected.
+2. On the repository's default branch, run a push or manual workflow with
+   `update-baseline: true` explicitly set. Keep your minimum scores enabled.
+   Without default branch metadata, the Action recognizes `main` and `master`.
+3. Review the changed pages, commit the baseline and remove the one-time input.
+   The next audit compares scores within the same engine major as usual.
+
+An automatic update cannot migrate an incompatible entry. A scan without a
+measured engine version cannot write scores. Run a fresh audit in that case.
 
 ## Upgrading from v1.0.4 or earlier
 
@@ -181,6 +206,13 @@ skipped checks, the Action fails before reporting a critical count. A reported
 total that matches the full list is accepted even when a client combined several
 pages. The Action never starts another scan to fill a missing page.
 
+If the scan reports a different final address or an invalid page marker, the
+Action stops before comparing findings, checking scores or updating a baseline.
+Use the final page URL directly and review any baseline known to have come
+from a redirect. A run with all checks, comparisons and updates off retains the
+raw result and warns that it evaluated no checks. Older responses without the
+marker can still be read.
+
 Use scores from 0 to 100 for `overall`, `usability`, `accessibility` and
 `clarity`. Decimal minimums and quoted decimal numbers are supported. A score of
 80 fails a minimum of 80.5. The Action rejects unknown score categories,
@@ -216,6 +248,14 @@ only.
 - The overall score covers the categories your plan shows, so it can change when
   the plan changes. Update the baseline after a plan change.
 
+If a scan stops tabbing early, the comparison still reports changes to controls
+that both scans reached. A keyboard trap or focus order issue that the shorter
+walk may have missed appears under **Not checked**. The Action still evaluates
+scores and other findings. A limited walk can save a baseline. It keeps older
+traps and focus-order issues that the scan did not reach for the same page
+and scan profile. A complete walk replaces the list. A score-only update
+does not make the saved issues eligible for comparison.
+
 ## Outputs
 
 | Output | Description |
@@ -229,12 +269,20 @@ only.
 | `report-url` | URL to full report on vertaaux.ai |
 | `job-id` | Audit job ID |
 | `result-json` | Full JSON result |
-| `regression-detected` | Whether a score regression was detected |
-| `baseline-comparison` | JSON comparison to baseline |
+| `regression-detected` | Whether a score regression was detected. Empty when engine versions prevent comparison |
+| `baseline-comparison` | JSON comparison to baseline. Check `skippedReason` for `engine-mismatch` or `engine-unknown` |
 | `comparison-url` | Owner-only link for a comparison with two distinct stored job IDs. Set only when `comparison-link` is `true` |
-| `finding-counts` | JSON counts for comparable PR scans, including `added`, `resolved`, `unchanged`, `regressed`, `improved` and `newCritical` |
+| `finding-counts` | JSON counts for comparable PR scans, including `added`, `resolved`, `unchanged`, `regressed`, `improved` and `newCritical`. Includes `notChecked` only when a limited Tab walk leaves findings unconfirmed |
 
 ## PR Comments
+
+Set `comment-on-pr: false` in the workflow to prevent the Action from
+creating or updating a PR comment.
+
+If you leave the input out, the Action uses `comment_on_pr` from
+`.vertaaux.yml`. Versions before 1.2.0 ignored that setting. If both are omitted, comments are enabled. An explicit
+workflow value wins in either direction. Set it in the trusted workflow
+when a pull request can change the configuration file.
 
 When running on pull requests with `comment-on-pr: true`, the action posts a rich comment with:
 
@@ -420,14 +468,13 @@ to `thresholds.overall` in the same file. Use only one of those two keys there.
 Keep CLI settings in the shared file, and use the Action keys above for its
 gates. Unknown top-level settings cause a configuration error.
 
-Three settings are accepted in the file but have no effect, because the matching
+Two settings are accepted in the file but have no effect, because the matching
 workflow input has a default that always wins. Set the input in the workflow
 instead:
 
 | In `.vertaaux.yml` (no effect) | Workflow input | Default |
 |---|---|---|
 | `mode` | `mode` | `basic` |
-| `comment_on_pr` | `comment-on-pr` | `true` |
 | `update_baseline_on_main` | `update-baseline` | `false` |
 
 When a workflow omits the failure switches, the Action now respects
@@ -445,17 +492,12 @@ including `fail-on-critical: true` and any required score minimums.
 
 ## Audit Modes
 
-Every mode audits only the URL that you give, with the same checks. The mode sets
-how long the audit may take before it fails.
+Every mode audits only the URL that you give, with the same checks and the same
+time for the page. `basic` is enough. The mode only changes the overall limit: 60
+seconds for `basic`, 90 for `standard` and 120 for `deep`. A longer limit does not
+add checks, and it does not prevent a partial audit.
 
-| Mode | Time limit | Use it for |
-|------|------------|------------|
-| `basic` | 60 seconds | Most pages |
-| `standard` | 90 seconds | Pages that reach the `basic` limit |
-| `deep` | 120 seconds | Large or slow pages |
-
-A longer limit does not add checks, and it does not prevent a partial audit. To
-audit more pages, add a step for each URL. A pull request comparison with
+To audit more pages, add a step for each URL. A pull request comparison with
 `finding-comparison` needs the same mode as the baseline.
 
 ## Threshold Behavior
@@ -595,6 +637,12 @@ jobs:
 ## License
 
 MIT
+
+## Running the Action tests
+
+Use Node.js 24.24.0 or a newer 24.x for local Action development. Install the repository and Action dependencies with `npm ci` at the repository root and `npm ci --prefix action`. Run `npm test --prefix action` from the root to exercise both suites, including the packaged Action against local fixtures.
+
+Use `*.test.ts` for Node tests and `*.vitest.ts` for tests that use Vitest. The Vitest runner uses the repository's existing installation and path aliases.
 
 ## Development
 

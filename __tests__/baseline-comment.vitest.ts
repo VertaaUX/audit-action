@@ -57,3 +57,16 @@ for (const [name, render] of Object.entries({ "the PR comment": formatPrComment 
     expect(comment).toMatch(/Status:.*Failed/);
   });
 }
+
+it.each(Object.entries({ "the PR comment": formatPrComment }))("%s marks a skipped engine comparison as a warning or a strict failure", (_name, render) => {
+  for (const strict of [false, true]) {
+    const comment = render(
+      { url: "https://example.test", mode: "standard", scores: { overall: 80 }, issues: [] },
+      { isNewPage: false, hasRegression: false, skippedReason: "engine-mismatch" },
+      { failOnRegression: strict },
+    );
+    expect(comment).toMatch(strict ? /Status:.*Failed/ : /Status:.*Warning/);
+    expect(comment).toMatch(/regression check skipped.*engine/i);
+    expect(comment).not.toMatch(/regression detected/i);
+  }
+});

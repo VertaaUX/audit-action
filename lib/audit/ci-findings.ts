@@ -29,6 +29,7 @@ export interface CiAudit {
   ruleset_version?: string;
   metadata?: {
     partial?: boolean;
+    keyboard_walk_partial?: boolean;
     blocked?: boolean;
     retryable?: boolean;
     failure_reason?: string;
@@ -44,6 +45,7 @@ export function validJobId(id: unknown): id is string {
 export type FindingSnapshot = {
   jobId?: string;
   profile: string;
+  limitedWalk?: true;
   issues: DeltaIssue[];
 };
 
@@ -130,8 +132,21 @@ export function snapshot(
   return {
     profile,
     issues,
+    ...(result.metadata?.keyboard_walk_partial && { limitedWalk: true as const }),
     ...(validJobId(result.job_id) ? { jobId: result.job_id } : {}),
   };
+}
+
+// Flattened responses can omit the category. Older snapshots also use
+// "general" for those findings. Other keyboard checks run independently.
+export function fromTabWalk({ ruleId }: DeltaIssue): boolean {
+  const slash = ruleId.indexOf("/");
+  const category = ruleId.slice(0, slash);
+  const rule = ruleId.slice(slash + 1);
+  return ((category === "accessibility" || category === "general") &&
+    (rule === "custom/keyboard-trap" || rule === "custom/keyboard-order_mismatch")) ||
+    ((category === "keyboard" || category === "general") &&
+      (rule === "trap" || rule === "order_mismatch"));
 }
 
 export function compareCiSnapshots(
@@ -161,12 +176,19 @@ export function compareCiSnapshots(
     severity: issue.severity.trim().toLowerCase(),
   }));
   const delta = compareFindingOccurrences({ issues: baseline }, after);
-  const added = delta.new_findings;
-  const resolved = delta.fixed_findings;
+  // Keep the occurrence matcher intact. Only an unmatched finding can
+  // depend on a control the opposite walk never reached.
+  const notChecked = [
+    ...(before.limitedWalk ? delta.new_findings.filter(fromTabWalk) : []),
+    ...(after.limitedWalk ? delta.fixed_findings.filter(fromTabWalk) : []),
+  ];
+  const unchecked = new Set(notChecked);
+  const added = delta.new_findings.filter((issue) => !unchecked.has(issue));
+  const resolved = delta.fixed_findings.filter((issue) => !unchecked.has(issue));
   const worse = delta.regressed_findings;
   const better = delta.improved_findings;
   const unchanged =
-    after.issues.length - added.length - worse.length - better.length;
+    after.issues.length - delta.new_findings.length - worse.length - better.length;
   const newCritical =
     added.filter((item) => item.severity === "critical").length +
     worse.filter((item) => item.to === "critical").length;
@@ -177,8 +199,9 @@ export function compareCiSnapshots(
     regressed: worse.length,
     improved: better.length,
     newCritical,
+    ...(notChecked.length > 0 && { notChecked: notChecked.length }),
   };
-  return { added, resolved, worse, better, counts };
+  return { added, resolved, worse, better, counts, notChecked };
 }
 
 /**

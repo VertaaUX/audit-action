@@ -29312,12 +29312,16 @@ module.exports = {
  * The engine version is persisted on every Audit row so that later deltas
  * can refuse (or explicitly allow) cross-major comparisons where rule
  * behaviour may have changed in incompatible ways.
+ *
+ * 5.0.0: axe-core findings count in production for the first time (#2270).
  */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.RULESET_VERSION = exports.CURRENT_ENGINE_VERSION = void 0;
+exports.LEGACY_ENGINE_VERSION = exports.RULESET_VERSION = exports.CURRENT_ENGINE_VERSION = void 0;
 exports.parseEngineVersion = parseEngineVersion;
+exports.storedEngineVersion = storedEngineVersion;
+exports.areScoresComparable = areScoresComparable;
 exports.isCrossMajor = isCrossMajor;
-exports.CURRENT_ENGINE_VERSION = "4.0.0";
+exports.CURRENT_ENGINE_VERSION = "5.0.0";
 exports.RULESET_VERSION = "1.0.0";
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/;
 function parseEngineVersion(v) {
@@ -29330,6 +29334,23 @@ function parseEngineVersion(v) {
         minor: Number(match[2]),
         patch: Number(match[3]),
     };
+}
+/** Rows stored before the version was recorded. */
+exports.LEGACY_ENGINE_VERSION = "4.0.0";
+/** The version that produced a stored result, from its scan manifest. */
+function storedEngineVersion(metadata) {
+    const manifest = typeof metadata === "object" && metadata !== null ? Reflect.get(metadata, "scanManifest") : null;
+    const version = typeof manifest === "object" && manifest !== null ? Reflect.get(manifest, "engineVersion") : null;
+    return typeof version === "string" && SEMVER_RE.test(version) ? version : exports.LEGACY_ENGINE_VERSION;
+}
+/**
+ * Whether two stored scores may be subtracted. Another engine major measured
+ * other things, so the difference says nothing about the page (#2270). Unlike
+ * `isCrossMajor` this never throws: it runs while pages render.
+ */
+function areScoresComparable(a, b) {
+    const major = (version) => parseEngineVersion(version && SEMVER_RE.test(version) ? version : exports.LEGACY_ENGINE_VERSION).major;
+    return major(a) === major(b);
 }
 function isCrossMajor(a, b) {
     return parseEngineVersion(a).major !== parseEngineVersion(b).major;
@@ -29414,6 +29435,7 @@ exports.Pz = validJobId;
 exports.KV = hasCompleteIssueCount;
 exports.M2 = hasIncompleteScan;
 exports.P9 = snapshot;
+exports.ft = fromTabWalk;
 exports.hU = compareCiSnapshots;
 exports.K5 = calculateOverallScore;
 const node_crypto_1 = __nccwpck_require__(7598);
@@ -29493,8 +29515,20 @@ function snapshot(result, target, mode) {
     return {
         profile,
         issues,
+        ...(result.metadata?.keyboard_walk_partial && { limitedWalk: true }),
         ...(validJobId(result.job_id) ? { jobId: result.job_id } : {}),
     };
+}
+// Flattened responses can omit the category. Older snapshots also use
+// "general" for those findings. Other keyboard checks run independently.
+function fromTabWalk({ ruleId }) {
+    const slash = ruleId.indexOf("/");
+    const category = ruleId.slice(0, slash);
+    const rule = ruleId.slice(slash + 1);
+    return ((category === "accessibility" || category === "general") &&
+        (rule === "custom/keyboard-trap" || rule === "custom/keyboard-order_mismatch")) ||
+        ((category === "keyboard" || category === "general") &&
+            (rule === "trap" || rule === "order_mismatch"));
 }
 function compareCiSnapshots(before, after) {
     if (!before ||
@@ -29513,11 +29547,18 @@ function compareCiSnapshots(before, after) {
         severity: issue.severity.trim().toLowerCase(),
     }));
     const delta = (0, finding_occurrences_1.compareFindingOccurrences)({ issues: baseline }, after);
-    const added = delta.new_findings;
-    const resolved = delta.fixed_findings;
+    // Keep the occurrence matcher intact. Only an unmatched finding can
+    // depend on a control the opposite walk never reached.
+    const notChecked = [
+        ...(before.limitedWalk ? delta.new_findings.filter(fromTabWalk) : []),
+        ...(after.limitedWalk ? delta.fixed_findings.filter(fromTabWalk) : []),
+    ];
+    const unchecked = new Set(notChecked);
+    const added = delta.new_findings.filter((issue) => !unchecked.has(issue));
+    const resolved = delta.fixed_findings.filter((issue) => !unchecked.has(issue));
     const worse = delta.regressed_findings;
     const better = delta.improved_findings;
-    const unchanged = after.issues.length - added.length - worse.length - better.length;
+    const unchanged = after.issues.length - delta.new_findings.length - worse.length - better.length;
     const newCritical = added.filter((item) => item.severity === "critical").length +
         worse.filter((item) => item.to === "critical").length;
     const counts = {
@@ -29527,8 +29568,9 @@ function compareCiSnapshots(before, after) {
         regressed: worse.length,
         improved: better.length,
         newCritical,
+        ...(notChecked.length > 0 && { notChecked: notChecked.length }),
     };
-    return { added, resolved, worse, better, counts };
+    return { added, resolved, worse, better, counts, notChecked };
 }
 /**
  * Calculate overall score from individual scores
@@ -46845,6 +46887,10 @@ var external_node_path_default = /*#__PURE__*/__nccwpck_require__.n(external_nod
 
 
 
+/** Never substitute the requested alias ("latest") or the version bundled in the Action. */
+function measuredVersion(value) {
+    return typeof value === "string" && /^(0|[1-9]\d*)\.\d+\.\d+$/.test(value) ? value : undefined;
+}
 const baseline_DEFAULT_BASELINE_PATH = ".vertaaux-baseline.json";
 /**
  * Resolve `baselinePath` against `process.cwd()` and assert the result stays
@@ -46964,7 +47010,7 @@ function recordedScores(baseline, url) {
  * Save updated baseline data to file
  * Preserves other URLs in the baseline while updating the target URL
  */
-function saveBaseline(baselinePath, url, scores, issuesCount, findings) {
+function saveBaseline(baselinePath, url, scores, issuesCount, evidence = {}, engineVersion) {
     const filePath = resolveBaselinePath(baselinePath);
     // Load existing baseline or create new
     let baseline = loadBaseline(baselinePath, true);
@@ -46977,14 +47023,14 @@ function saveBaseline(baselinePath, url, scores, issuesCount, findings) {
     }
     // Normalize URL for consistent keying
     const normalizedUrl = normalizeUrl(url);
-    // Update the page entry
     baseline.pages[normalizedUrl] = {
+        engine_version: engineVersion,
         overall: scores.overall ?? scores.ux,
         usability: scores.usability ?? scores.ux,
         accessibility: scores.accessibility,
         clarity: scores.clarity,
-        issues_count: issuesCount,
-        findings,
+        issues_count: evidence.findings?.issues.length ?? issuesCount,
+        ...evidence,
     };
     // Update timestamp
     baseline.updated = new Date().toISOString();
@@ -47003,7 +47049,7 @@ function saveBaseline(baselinePath, url, scores, issuesCount, findings) {
  * Compare current scores to baseline for regression detection
  * Marks an absent URL as a new page
  */
-function compareToBaseline(baseline, url, currentScores, regressionThreshold = 0) {
+function compareToBaseline(baseline, url, currentScores, regressionThreshold = 0, engineVersion) {
     // No baseline file at all
     if (!baseline) {
         return {
@@ -47018,6 +47064,15 @@ function compareToBaseline(baseline, url, currentScores, regressionThreshold = 0
         return {
             hasRegression: false,
             isNewPage: true,
+        };
+    }
+    // Score-only v1 files cannot establish which rules produced the scores.
+    const prior = measuredVersion(pageBaseline.engine_version);
+    if (!prior || !engineVersion || prior.split(".")[0] !== engineVersion.split(".")[0]) {
+        return {
+            isNewPage: false,
+            hasRegression: false,
+            skippedReason: prior && engineVersion ? "engine-mismatch" : "engine-unknown",
         };
     }
     const comparison = {
@@ -47154,9 +47209,33 @@ function safeLinkTarget(url) {
 
 
 
+function updatedFindings(previous, current, metadata) {
+    const prior = previous?.findings ?? previous?.pendingWalk;
+    if (!metadata?.keyboard_walk_partial || !prior)
+        return { findings: current };
+    if (!current) {
+        // No fresh full list to compare. Retain only walk evidence, separately
+        // from findings, so the existing PR check still rejects this baseline.
+        const issues = prior.issues.filter(ci_findings/* fromTabWalk */.ft);
+        return issues.length ? { pendingWalk: { profile: prior.profile, issues, limitedWalk: true } } : {};
+    }
+    if (prior.profile !== current.profile)
+        return { findings: current };
+    // Only carry missing earlier occurrences. A new control unseen by a
+    // limited baseline is already present in the current snapshot.
+    const { notChecked } = (0,ci_findings/* compareCiSnapshots */.hU)({ ...prior, limitedWalk: undefined }, current);
+    if (!notChecked.length)
+        return { findings: current };
+    // No single job represents this combined list. Do not link it as one.
+    return { findings: {
+            profile: current.profile,
+            limitedWalk: true,
+            issues: [...current.issues, ...notChecked],
+        } };
+}
 /** The report page 404s until the website enables CI_REPORTS_ENABLED. */
 function compareFindings(before, after, { shouldLinkReport = false } = {}) {
-    const { added, resolved, worse, better, counts } = (0,ci_findings/* compareCiSnapshots */.hU)(before, after);
+    const { added, resolved, worse, better, counts, notChecked } = (0,ci_findings/* compareCiSnapshots */.hU)(before, after);
     const { unchanged } = counts;
     const comparisonUrl = shouldLinkReport &&
         (0,ci_findings/* validJobId */.Pz)(before?.jobId) &&
@@ -47170,6 +47249,9 @@ function compareFindings(before, after, { shouldLinkReport = false } = {}) {
         `${added.length} new, ${resolved.length} resolved, ${unchanged} unchanged, ${worse.length} regressed, ${better.length} improved`,
         "",
     ];
+    if (notChecked.length) {
+        lines.push(`The Tab walk ended early in at least one scan. Unchecked findings: ${notChecked.length}.`, "");
+    }
     const changes = [
         ...added.map((issue) => ({ kind: "New", issue })),
         ...worse.map(({ issue, from, to }) => ({
@@ -47177,6 +47259,7 @@ function compareFindings(before, after, { shouldLinkReport = false } = {}) {
             issue,
         })),
         ...resolved.map((issue) => ({ kind: "Resolved", issue })),
+        ...notChecked.map((issue) => ({ kind: "Not checked", issue })),
         ...better.map(({ issue, from, to }) => ({
             kind: `Improved (${from} → ${to})`,
             issue,
@@ -47508,6 +47591,8 @@ function determineOverallStatus(audit, comparison, config) {
             return "fail";
         }
     }
+    if (comparison?.skippedReason)
+        return config.failOnRegression ? "fail" : "warn";
     if (config.failOnRegression && comparison?.hasRegression)
         return "fail";
     if (comparison?.hasRegression || (config.failOnRegression && comparison?.isNewPage))
@@ -47582,7 +47667,13 @@ function formatPrComment(audit, comparison, config) {
         issuesContent += "\n";
     }
     let regressionBanner = "";
-    if (comparison?.hasRegression) {
+    if (comparison?.skippedReason) {
+        regressionBanner = `
+> **Warning:** Regression check skipped. The engine versions differ or are unknown. Review the baseline on the trusted branch.
+
+`;
+    }
+    else if (comparison?.hasRegression) {
         regressionBanner = `
 > **Warning:** Score regression detected compared to baseline. Review the changes below.
 
@@ -48076,6 +48167,83 @@ function prepareBaseline(url, config, updateInput, pathFromConfig) {
     }
     return { policy, baseline, basePage, update: false };
 }
+/** A page redirect cannot establish the state of the requested page. */
+function checkPageEvidence(audit, url, config, prepared) {
+    const marker = audit.metadata?.scanManifest?.targetMatched;
+    if (marker === undefined || marker === true)
+        return;
+    const message = "The scan did not confirm the requested page. Audit the final address directly.";
+    const { baseline, basePage, update } = prepared;
+    // Even an advisory score delta would compare different pages.
+    if (update || basePage || baseline?.pages[normalizeUrl(url)] ||
+        config.failOnCritical || config.failOnRegression || Object.keys(config.thresholds).length > 0) {
+        throw new Error(message);
+    }
+    return message;
+}
+async function reportPageMismatch(mismatch, rawResult, jobId) {
+    // Preserve the raw report without publishing a passing score or PR verdict.
+    core_warning(mismatch);
+    setOutput("result-json", JSON.stringify(rawResult));
+    setOutput("job-id", jobId || "");
+    if (jobId)
+        setOutput("report-url", `https://vertaaux.ai/reports/${jobId}`);
+    await summary_summary.addRaw(`${mismatch} No checks were evaluated.`).write();
+}
+// The top-level engine_version can be the requested alias "latest".
+function auditEngineVersion(audit) {
+    return measuredVersion(audit.metadata?.scanManifest?.engineVersion);
+}
+function isExplicitRefresh(updateBaselineInput) {
+    // The automatic main-branch update must not replace a non-comparable baseline.
+    const { eventName, ref, payload } = github_context;
+    const branch = payload.repository?.default_branch;
+    return updateBaselineInput === "true" &&
+        (eventName === "push" || eventName === "workflow_dispatch") &&
+        (branch ? ref === `refs/heads/${branch}` : isMainBranch());
+}
+async function reportScoreComparison(comparison, strict) {
+    setOutput("regression-detected", comparison.skippedReason ? "" : comparison.hasRegression.toString());
+    setOutput("baseline-comparison", JSON.stringify(comparison));
+    if (comparison.skippedReason) {
+        const skipNotice = comparison.skippedReason === "engine-mismatch"
+            ? "Regression check skipped. The baseline uses a different engine major."
+            : "Regression check skipped. The engine version is unknown.";
+        core_warning(skipNotice);
+        await summary_summary.addRaw("\n" + skipNotice + "\n").write();
+    }
+    else if (comparison.isNewPage) {
+        const notice = "Regression check skipped. No baseline is available for this page.";
+        if (strict) {
+            core_warning(notice);
+            await summary_summary.addRaw("\n" + notice + "\n").write();
+        }
+        else {
+            info(notice);
+        }
+    }
+    else if (comparison.hasRegression) {
+        core_warning("Regression detected compared to baseline");
+    }
+}
+/** Only an explicit refresh may replace scores from an unknown or incompatible engine. */
+function canUseScores(comparison, engineVersion, strict, update, input) {
+    if (update && !engineVersion) {
+        setFailed("Cannot save scores without a measured engine version. Run a fresh audit.");
+        return false;
+    }
+    if (comparison.skippedReason && !isExplicitRefresh(input)) {
+        const guidance = engineVersion
+            ? "Review the new scores, then run with update-baseline: true on the default branch and commit the file."
+            : "Run a fresh audit with a measured engine version.";
+        if (strict)
+            setFailed(guidance);
+        else
+            core_warning(guidance);
+        return false;
+    }
+    return true;
+}
 /**
  * Main action entrypoint
  */
@@ -48132,12 +48300,18 @@ async function run() {
         if (!wait) {
             core_warning("wait=false is not recommended for CI - results may not be available");
         }
-        const { policy, baseline, basePage, update } = prepareBaseline(url, config, updateBaselineInput, Boolean(fileConfig.baseline_file && !baselineFileInput));
+        const prepared = prepareBaseline(url, config, updateBaselineInput, Boolean(fileConfig.baseline_file && !baselineFileInput));
+        const { policy, baseline, basePage, update } = prepared;
         const shouldLinkReport = readComparisonLink();
         const recorded = config.failOnRegression || update ? recordedScores(baseline, url) : undefined;
         // Execute CLI
         const rawResult = await executeCli(url, config.mode, timeout, apiKey);
         const cliResult = readAudit(rawResult);
+        const mismatch = checkPageEvidence(cliResult, url, config, prepared);
+        if (mismatch) {
+            await reportPageMismatch(mismatch, rawResult, cliResult.job_id);
+            return;
+        }
         const visibility = readFindingVisibility(cliResult);
         const visibilityNote = checkFindingVisibility(visibility, {
             failOnCritical: config.failOnCritical,
@@ -48167,7 +48341,8 @@ async function run() {
             setOutput("finding-counts", JSON.stringify(changes.counts));
         if (changes?.comparisonUrl)
             setOutput("comparison-url", changes.comparisonUrl);
-        const comparison = compareToBaseline(baseline, url, measured, config.regressionThreshold);
+        const engineVersion = auditEngineVersion(cliResult);
+        const comparison = compareToBaseline(baseline, url, measured, config.regressionThreshold, engineVersion);
         // Set outputs
         setOutput("job-id", jobId);
         setOutput("overall-score", overallScore?.toString() || "");
@@ -48178,8 +48353,6 @@ async function run() {
         setOutput("critical-count", criticalCount.toString());
         setOutput("report-url", reportUrl);
         setOutput("result-json", JSON.stringify(rawResult));
-        setOutput("regression-detected", comparison.hasRegression.toString());
-        setOutput("baseline-comparison", JSON.stringify(comparison));
         // Log summary
         info("--- Audit Results ---");
         info(`Job ID: ${jobId}`);
@@ -48200,19 +48373,7 @@ async function run() {
             await summary_summary.addRaw("\n" + visibilityNote + "\n").write();
         if (changes)
             await summary_summary.addRaw("\n" + changes.markdown + "\n").write();
-        if (comparison.isNewPage) {
-            const notice = "Regression check skipped. No baseline is available for this page.";
-            if (config.failOnRegression) {
-                core_warning(notice);
-                await summary_summary.addRaw("\n" + notice + "\n").write();
-            }
-            else {
-                info(notice);
-            }
-        }
-        else if (comparison.hasRegression) {
-            core_warning("Regression detected compared to baseline");
-        }
+        await reportScoreComparison(comparison, config.failOnRegression);
         // Post PR comment (if in PR context and enabled)
         if (isPullRequest() && config.commentOnPr && githubToken) {
             info("Posting PR comment...");
@@ -48263,12 +48424,15 @@ async function run() {
             setFailed(`Audit failed threshold checks: ${message}`);
             return;
         }
+        if (!canUseScores(comparison, engineVersion, config.failOnRegression, update, updateBaselineInput))
+            return;
         // Never replace a known baseline with evidence from a failed gate.
         if (update) {
-            saveBaseline(config.baselineFile, url, measured, issuesCount, current);
+            const evidence = updatedFindings(recorded, current, cliResult.metadata);
+            saveBaseline(config.baselineFile, url, measured, issuesCount, evidence, engineVersion);
             info("Commit the updated baseline to persist it.");
         }
-        if (!config.failOnRegression || !comparison.isNewPage) {
+        if (!comparison.skippedReason && (!config.failOnRegression || !comparison.isNewPage)) {
             info("All threshold checks passed");
         }
     }

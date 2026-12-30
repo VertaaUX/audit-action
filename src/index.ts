@@ -9,13 +9,14 @@ import {
   normalizeUrl,
   saveBaseline,
   compareToBaseline,
+  measuredVersion,
   recordedScores,
   setAsideLegacyEntry,
   isScore,
   type ScoreComparison,
   type BaselineScores,
 } from "./baseline.js";
-import { snapshot, compareFindings } from "./findings.js";
+import { snapshot, compareFindings, updatedFindings } from "./findings.js";
 import {
   calculateOverallScore,
   hasCompleteIssueCount,
@@ -390,6 +391,95 @@ function prepareBaseline(
   return { policy, baseline, basePage, update: false };
 }
 
+/** A page redirect cannot establish the state of the requested page. */
+function checkPageEvidence(
+  audit: CliResult,
+  url: string,
+  config: MergedConfig,
+  prepared: ReturnType<typeof prepareBaseline>,
+): string | undefined {
+  const marker = audit.metadata?.scanManifest?.targetMatched;
+  if (marker === undefined || marker === true) return;
+
+  const message = "The scan did not confirm the requested page. Audit the final address directly.";
+  const { baseline, basePage, update } = prepared;
+  // Even an advisory score delta would compare different pages.
+  if (update || basePage || baseline?.pages[normalizeUrl(url)] ||
+      config.failOnCritical || config.failOnRegression || Object.keys(config.thresholds).length > 0) {
+    throw new Error(message);
+  }
+  return message;
+}
+
+async function reportPageMismatch(mismatch: string, rawResult: unknown, jobId?: string): Promise<void> {
+  // Preserve the raw report without publishing a passing score or PR verdict.
+  core.warning(mismatch);
+  core.setOutput("result-json", JSON.stringify(rawResult));
+  core.setOutput("job-id", jobId || "");
+  if (jobId) core.setOutput("report-url", `https://vertaaux.ai/reports/${jobId}`);
+  await core.summary.addRaw(`${mismatch} No checks were evaluated.`).write();
+}
+
+// The top-level engine_version can be the requested alias "latest".
+function auditEngineVersion(audit: CliResult): string | undefined {
+  return measuredVersion(audit.metadata?.scanManifest?.engineVersion);
+}
+
+function isExplicitRefresh(updateBaselineInput: string): boolean {
+  // The automatic main-branch update must not replace a non-comparable baseline.
+  const { eventName, ref, payload } = github.context;
+  const branch = payload.repository?.default_branch;
+  return updateBaselineInput === "true" &&
+    (eventName === "push" || eventName === "workflow_dispatch") &&
+    (branch ? ref === `refs/heads/${branch}` : isMainBranch());
+}
+
+async function reportScoreComparison(comparison: ScoreComparison, strict: boolean): Promise<void> {
+  core.setOutput("regression-detected", comparison.skippedReason ? "" : comparison.hasRegression.toString());
+  core.setOutput("baseline-comparison", JSON.stringify(comparison));
+
+  if (comparison.skippedReason) {
+    const skipNotice = comparison.skippedReason === "engine-mismatch"
+      ? "Regression check skipped. The baseline uses a different engine major."
+      : "Regression check skipped. The engine version is unknown.";
+    core.warning(skipNotice);
+    await core.summary.addRaw("\n" + skipNotice + "\n").write();
+  } else if (comparison.isNewPage) {
+    const notice = "Regression check skipped. No baseline is available for this page.";
+    if (strict) {
+      core.warning(notice);
+      await core.summary.addRaw("\n" + notice + "\n").write();
+    } else {
+      core.info(notice);
+    }
+  } else if (comparison.hasRegression) {
+    core.warning("Regression detected compared to baseline");
+  }
+}
+
+/** Only an explicit refresh may replace scores from an unknown or incompatible engine. */
+function canUseScores(
+  comparison: ScoreComparison,
+  engineVersion: string | undefined,
+  strict: boolean,
+  update: boolean,
+  input: string,
+): boolean {
+  if (update && !engineVersion) {
+    core.setFailed("Cannot save scores without a measured engine version. Run a fresh audit.");
+    return false;
+  }
+  if (comparison.skippedReason && !isExplicitRefresh(input)) {
+    const guidance = engineVersion
+      ? "Review the new scores, then run with update-baseline: true on the default branch and commit the file."
+      : "Run a fresh audit with a measured engine version.";
+    if (strict) core.setFailed(guidance);
+    else core.warning(guidance);
+    return false;
+  }
+  return true;
+}
+
 /**
  * Main action entrypoint
  */
@@ -456,9 +546,10 @@ async function run(): Promise<void> {
       );
     }
 
-    const { policy, baseline, basePage, update } = prepareBaseline(
+    const prepared = prepareBaseline(
       url, config, updateBaselineInput, Boolean(fileConfig.baseline_file && !baselineFileInput),
     );
+    const { policy, baseline, basePage, update } = prepared;
     const shouldLinkReport = readComparisonLink();
 
     const recorded = config.failOnRegression || update ? recordedScores(baseline, url) : undefined;
@@ -466,6 +557,11 @@ async function run(): Promise<void> {
     // Execute CLI
     const rawResult = await executeCli(url, config.mode, timeout, apiKey);
     const cliResult = readAudit(rawResult);
+    const mismatch = checkPageEvidence(cliResult, url, config, prepared);
+    if (mismatch) {
+      await reportPageMismatch(mismatch, rawResult, cliResult.job_id);
+      return;
+    }
     const visibility = readFindingVisibility(cliResult);
     const visibilityNote = checkFindingVisibility(visibility, {
       failOnCritical: config.failOnCritical,
@@ -496,11 +592,13 @@ async function run(): Promise<void> {
     if (changes) core.setOutput("finding-counts", JSON.stringify(changes.counts));
     if (changes?.comparisonUrl) core.setOutput("comparison-url", changes.comparisonUrl);
 
+    const engineVersion = auditEngineVersion(cliResult);
     const comparison = compareToBaseline(
       baseline,
       url,
       measured,
-      config.regressionThreshold
+      config.regressionThreshold,
+      engineVersion,
     );
 
     // Set outputs
@@ -513,8 +611,6 @@ async function run(): Promise<void> {
     core.setOutput("critical-count", criticalCount.toString());
     core.setOutput("report-url", reportUrl);
     core.setOutput("result-json", JSON.stringify(rawResult));
-    core.setOutput("regression-detected", comparison.hasRegression.toString());
-    core.setOutput("baseline-comparison", JSON.stringify(comparison));
 
     // Log summary
     core.info("--- Audit Results ---");
@@ -536,17 +632,7 @@ async function run(): Promise<void> {
     if (visibilityNote) await core.summary.addRaw("\n" + visibilityNote + "\n").write();
     if (changes) await core.summary.addRaw("\n" + changes.markdown + "\n").write();
 
-    if (comparison.isNewPage) {
-      const notice = "Regression check skipped. No baseline is available for this page.";
-      if (config.failOnRegression) {
-        core.warning(notice);
-        await core.summary.addRaw("\n" + notice + "\n").write();
-      } else {
-        core.info(notice);
-      }
-    } else if (comparison.hasRegression) {
-      core.warning("Regression detected compared to baseline");
-    }
+    await reportScoreComparison(comparison, config.failOnRegression);
 
     // Post PR comment (if in PR context and enabled)
     if (isPullRequest() && config.commentOnPr && githubToken) {
@@ -615,13 +701,16 @@ async function run(): Promise<void> {
       return;
     }
 
+    if (!canUseScores(comparison, engineVersion, config.failOnRegression, update, updateBaselineInput)) return;
+
     // Never replace a known baseline with evidence from a failed gate.
     if (update) {
-      saveBaseline(config.baselineFile, url, measured, issuesCount, current);
+      const evidence = updatedFindings(recorded, current, cliResult.metadata);
+      saveBaseline(config.baselineFile, url, measured, issuesCount, evidence, engineVersion);
       core.info("Commit the updated baseline to persist it.");
     }
 
-    if (!config.failOnRegression || !comparison.isNewPage) {
+    if (!comparison.skippedReason && (!config.failOnRegression || !comparison.isNewPage)) {
       core.info("All threshold checks passed");
     }
   } catch (error) {

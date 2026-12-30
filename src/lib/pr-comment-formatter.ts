@@ -46,6 +46,7 @@ export interface PrCommentBaselineComparison {
   clarity?: { current: number; baseline: number; delta: number };
   hasRegression: boolean;
   isNewPage: boolean;
+  skippedReason?: "engine-mismatch" | "engine-unknown";
 }
 
 export interface PrCommentConfig {
@@ -162,6 +163,7 @@ function determineOverallStatus(
     }
   }
 
+  if (comparison?.skippedReason) return config.failOnRegression ? "fail" : "warn";
   if (config.failOnRegression && comparison?.hasRegression) return "fail";
   if (comparison?.hasRegression || (config.failOnRegression && comparison?.isNewPage)) return "warn";
   return "pass";
@@ -270,7 +272,12 @@ export function formatPrComment(
   }
 
   let regressionBanner = "";
-  if (comparison?.hasRegression) {
+  if (comparison?.skippedReason) {
+    regressionBanner = `
+> **Warning:** Regression check skipped. The engine versions differ or are unknown. Review the baseline on the trusted branch.
+
+`;
+  } else if (comparison?.hasRegression) {
     regressionBanner = `
 > **Warning:** Score regression detected compared to baseline. Review the changes below.
 

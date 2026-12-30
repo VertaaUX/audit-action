@@ -1,3 +1,4 @@
+import { measuredEngine } from "./fixtures/engine.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -20,6 +21,7 @@ const action = parseYaml(readFileSync(join(actionRoot, "action.yml"), "utf8")) a
 };
 const url = "https://example.test/Checkout";
 const cleanAudit = {
+  ...measuredEngine,
   status: "completed",
   job_id: "fixture-config",
   url,
@@ -80,7 +82,7 @@ function run({
     if (config !== undefined) writeFileSync(join(cwd, ".vertaaux.yml"), config);
     const file = join(cwd, ".vertaaux-baseline.json");
     if (baseline !== undefined) {
-      writeFileSync(file, typeof baseline === "string" ? baseline : stored({ overall: baseline }));
+      writeFileSync(file, typeof baseline === "string" ? baseline : stored({ overall: baseline, engine_version: "5.0.0" }));
     }
     const child = spawnSync(process.execPath, [entry], {
       cwd,
@@ -124,6 +126,32 @@ function assertRejectedBeforeAudit(actual: ReturnType<typeof run>, secret?: stri
   assert.equal(actual.outputs, "");
   assert.equal(actual.summary, "");
 }
+
+for (const [label, config, override, enabled] of [
+  ["defaults to comments", undefined, undefined, true],
+  ["respects a file opt-out", "comment_on_pr: false", undefined, false],
+  ["allows the workflow to opt in", "comment_on_pr: false", "true", true],
+  ["allows the workflow to opt out", "comment_on_pr: true", "false", false],
+] as const) {
+  test(`PR comment policy ${label}`, () => {
+    // With no token the packaged Action warns only if it would post a comment.
+    const actual = run({
+      config,
+      inputs: {
+        GITHUB_EVENT_NAME: "pull_request",
+        "INPUT_GITHUB-TOKEN": "",
+        ...(override === undefined ? {} : { "INPUT_COMMENT-ON-PR": override }),
+      },
+    });
+    assert.equal(actual.status, 0, actual.log);
+    assert.equal(actual.invoked, true);
+    assert.equal(actual.log.includes("PR comment enabled but no github-token"), enabled, actual.log);
+  });
+}
+
+test("PR comment policy rejects an invalid file setting before the audit", () => {
+  assertRejectedBeforeAudit(run({ config: "comment_on_pr: sometimes" }));
+});
 
 test("a file regression gate is honored when the workflow omits the input", () => {
   const actual = run({
@@ -274,7 +302,7 @@ test("a first run stays usable and explicitly reports that regression was skippe
 
 test("strict regression accepts zero, the ux alias and a drop equal to tolerance", () => {
   const actual = run({
-    baseline: stored({ overall: 5, usability: 0 }),
+    baseline: stored({ overall: 5, usability: 0, engine_version: "5.0.0" }),
     audit: { ...cleanAudit, scores: { ux: 0 } },
     inputs: strict,
   });
@@ -309,7 +337,7 @@ for (const [label, inputs, audit] of [
   ["critical finding", {}, criticalAudit],
 ] as const) {
   test(`a failed ${label} gate leaves the previous file intact`, () => {
-    const baseline = stored({ overall: 90 });
+    const baseline = stored({ overall: 90, engine_version: "5.0.0" });
     const actual = run({ baseline, inputs: { ...update, ...inputs }, audit });
     assert.equal(actual.status, 1, actual.log);
     assert.equal(actual.saved, baseline);
@@ -408,4 +436,66 @@ test("an array of values cannot stand in for a score record", () => {
   const actual = run({ baseline: 80, inputs: strict, audit: { ...cleanAudit, scores: [95] } });
   assert.equal(actual.status, 1, actual.log);
   assert.equal(actual.outputs, "");
+});
+
+const older = stored({ overall: 95, engine_version: "4.0.0" });
+const refresh = { ...onMain, ...strict, ...update };
+
+test("save the measured engine, not the latest alias, even with finding comparison off", () => {
+  const result = run({ inputs: refresh });
+  assert.equal(result.status, 0, result.log);
+  assert.equal(JSON.parse(result.saved!).pages[url.toLowerCase()].engine_version, "5.1.0");
+});
+
+for (const [label, reason, baseline] of [
+  ["another major", "engine-mismatch", older],
+  ["missing version", "engine-unknown", stored({ overall: 95 })],
+  ["alias", "engine-unknown", stored({ overall: 95, engine_version: "latest" })],
+] as const) {
+  test("incomparable scores (" + label + ") never report a regression or a clean check", () => {
+    for (const blocking of [false, true]) {
+      const actual = run({ baseline, inputs: blocking ? strict : {} });
+      assert.equal(actual.status, Number(blocking), actual.log);
+      assert.equal(actual.saved, baseline);
+      assert.match(actual.summary, /regression check skipped.*engine/i);
+      assert.match(actual.outputs, new RegExp('"skippedReason":"' + reason + '"'));
+      assert.doesNotMatch(actual.outputs, /"delta":|regression-detected<<[^\n]+\n(?:true|false)\n/);
+      assert.doesNotMatch(actual.log, /regression detected|All threshold checks passed/i);
+    }
+  });
+}
+
+test("a deliberate refresh on main keeps minimums and subsequent same-major checks", () => {
+  const failed = run({ baseline: older, inputs: { ...refresh, INPUT_THRESHOLD: "85" } });
+  assert.equal(failed.status, 1, failed.log);
+  assert.match(failed.log, /below threshold 85/);
+  assert.equal(failed.saved, older);
+  const updated = run({ baseline: older, inputs: refresh });
+  assert.equal(updated.status, 0, updated.log);
+  assert.match(updated.summary, /regression check skipped/i);
+  assert.equal(JSON.parse(updated.saved!).pages[url.toLowerCase()].engine_version, "5.1.0");
+  const lower = run({ baseline: updated.saved, inputs: refresh, audit: { ...cleanAudit, scores: { overall: 70 } } });
+  assert.equal(lower.status, 1, lower.log);
+  assert.match(lower.outputs, /"delta":-10/);
+  assert.equal(lower.saved, updated.saved);
+});
+
+test("no implicit update, feature push or PR can replace incompatible history", () => {
+  for (const inputs of [
+    { ...refresh, "INPUT_UPDATE-BASELINE": "" },
+    { ...refresh, GITHUB_REF: "refs/heads/feature" },
+    { ...refresh, GITHUB_EVENT_NAME: "pull_request_target" },
+  ]) {
+    const actual = run({ baseline: older, inputs });
+    assert.equal(actual.status, 1, actual.log);
+    assert.match(actual.log, /update-baseline: true/);
+    assert.equal(actual.saved, older);
+  }
+});
+
+test("an absent measured version cannot replace an existing baseline", () => {
+  const actual = run({ baseline: older, inputs: refresh, audit: { ...cleanAudit, metadata: {} } });
+  assert.equal(actual.status, 1, actual.log);
+  assert.match(actual.log, /engine version/i);
+  assert.equal(actual.saved, older);
 });

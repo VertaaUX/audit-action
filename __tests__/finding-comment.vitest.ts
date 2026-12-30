@@ -24,6 +24,37 @@ const audit = {
 };
 const before = snapshot(audit, url, mode);
 
+it.each([
+  { category: "keyboard", type: "trap" },
+  { category: "keyboard", type: "order_mismatch", rule_id: "synthetic/keyboard-0" },
+  { category: "accessibility", rule_id: "custom/keyboard-trap" },
+  { ruleId: "custom/keyboard-order_mismatch" },
+])("keeps a limited walk from clearing a stored $category issue", (identity) => {
+  const prior = snapshot({
+    ...audit, issues: [{ title: "Focus", severity: "medium", ...identity }],
+  }, url, mode);
+  const current = snapshot({
+    ...audit,
+    metadata: { keyboard_walk_partial: true },
+    issues: [issue],
+  }, url, mode);
+  const changes = compareFindings(prior, current);
+  expect(changes.counts).toMatchObject({
+    added: 1, newCritical: 1, resolved: 0, notChecked: 1, unchanged: 0,
+  });
+  expect(changes.markdown).toContain("Not checked");
+});
+
+it("keeps real severity changes on controls reached by both limited walks", () => {
+  const limited = { ...audit, metadata: { keyboard_walk_partial: true } };
+  const focus = { ...issue, ruleId: "custom/keyboard-trap" };
+  const prior = snapshot({ ...limited, issues: [{ ...focus, severity: "medium" }] }, url, mode);
+  const current = snapshot({ ...limited, issues: [focus] }, url, mode);
+  const changes = compareFindings(prior, current);
+  expect(changes.counts).toMatchObject({ regressed: 1, newCritical: 1, added: 0, resolved: 0 });
+  expect(changes.counts).not.toHaveProperty("notChecked");
+});
+
 it("reports the changed finding alongside the real score delta and neutralizes page text", () => {
   const extra = {
     ...issue,
